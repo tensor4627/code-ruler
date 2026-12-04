@@ -33,8 +33,8 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       parameters: {
         type: 'object',
         properties: {
-          proposalId: { type: 'string' },
-          revision: { type: 'integer' },
+          proposalId: { type: 'string', description: 'Optional proposal ID to inspect in detail.' },
+          revision: { type: 'integer', description: 'Optional proposal revision number.' },
         },
         additionalProperties: false,
       },
@@ -66,19 +66,28 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       parameters: {
         type: 'object',
         properties: {
-          proposalId: { type: 'string' },
-          title: { type: 'string' },
-          rationale: { type: 'string' },
-          evidenceVersion: { type: 'string' },
+          proposalId: { type: 'string', description: 'Existing proposal ID to revise, or omit to create a new proposal.' },
+          title: { type: 'string', description: 'Short proposal title when creating a new proposal.' },
+          rationale: { type: 'string', description: 'Why this specification change is needed.' },
+          evidenceVersion: { type: 'string', description: 'Baseline/evidence version identifier.' },
           changes: {
             type: 'array',
+            description: 'Proposed file changes.',
             items: {
               type: 'object',
               properties: {
-                path: { type: 'string' },
-                afterText: { type: ['string', 'null'] },
+                path: { type: 'string', description: 'Workspace-relative file path.' },
+                afterText: {
+                  type: 'string',
+                  description: 'Full UTF-8 target file content. Omit and set delete=true to propose file deletion.',
+                },
+                delete: {
+                  type: 'boolean',
+                  description: 'Set true to propose deleting this file instead of providing afterText.',
+                },
               },
-              required: ['path', 'afterText'],
+              required: ['path'],
+              additionalProperties: false,
             },
           },
         },
@@ -95,7 +104,28 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
           title?: string
           rationale: string
           evidenceVersion: string
-          changes: Array<{ path: string; afterText: string | null }>
+          changes: Array<{ path: string; afterText?: string | null; delete?: boolean }>
+        }
+        const normalizedChanges: Array<{ path: string; afterText: string | null }> = []
+        for (const c of args.changes) {
+          if (c.delete === true && typeof c.afterText === 'string') {
+            return {
+              ok: false,
+              error: 'CONFLICTING_CHANGE',
+              message: `Change for '${c.path}' cannot specify both string 'afterText' and 'delete: true'.`,
+            }
+          }
+          if (c.delete === true || c.afterText === null) {
+            normalizedChanges.push({ path: c.path, afterText: null })
+          } else if (typeof c.afterText === 'string') {
+            normalizedChanges.push({ path: c.path, afterText: c.afterText })
+          } else {
+            return {
+              ok: false,
+              error: 'MISSING_CHANGE_CONTENT',
+              message: `Change for '${c.path}' must specify either string 'afterText' or 'delete: true'.`,
+            }
+          }
         }
         const binding = resolveBindingFromExec(ctx, exec.agent)
         const proposals = new ProposalService(getStorage())
@@ -105,7 +135,7 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
             proposalId: args.proposalId,
             rationale: args.rationale,
             evidenceVersion: args.evidenceVersion,
-            changes: args.changes,
+            changes: normalizedChanges,
             requestReviewNow: false,
           })
         }
@@ -115,7 +145,7 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
           title: args.title || 'Specification proposal',
           rationale: args.rationale,
           evidenceVersion: args.evidenceVersion,
-          changes: args.changes,
+          changes: normalizedChanges,
           requestReviewNow: false,
         })
       },
@@ -126,8 +156,8 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       parameters: {
         type: 'object',
         properties: {
-          proposalId: { type: 'string' },
-          revision: { type: 'integer' },
+          proposalId: { type: 'string', description: 'Proposal ID to submit for human review.' },
+          revision: { type: 'integer', description: 'Optional revision number; defaults to latest draft.' },
         },
         required: ['proposalId'],
         additionalProperties: false,
@@ -148,14 +178,34 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       parameters: {
         type: 'object',
         properties: {
-          caseId: { type: 'string' },
-          sourceEvent: { type: 'string' },
-          changeId: { type: 'string' },
-          sourceType: { type: 'string' },
-          intent: { type: 'string' },
-          diffRef: { type: 'string' },
-          anchors: { type: 'object' },
-          scope: { type: 'object' },
+          caseId: { type: 'string', description: 'Unique case identifier.' },
+          sourceEvent: { type: 'string', description: 'Originating event type identifier.' },
+          changeId: { type: 'string', description: 'Deduplication key for the underlying change.' },
+          sourceType: { type: 'string', description: 'Source category (e.g., user_tweak, hotfix).' },
+          intent: { type: 'string', description: 'Observed user intent summary.' },
+          diffRef: { type: 'string', description: 'Commit, patch, or diff reference.' },
+          anchors: {
+            type: 'object',
+            description: 'Code or spec anchor references.',
+            properties: {
+              file: { type: 'string' },
+              clause: { type: 'string' },
+              line: { type: 'integer' },
+              note: { type: 'string' },
+            },
+            additionalProperties: true,
+          },
+          scope: {
+            type: 'object',
+            description: 'Applicability scope metadata.',
+            properties: {
+              targetObject: { type: 'string' },
+              operation: { type: 'string' },
+              clauseRef: { type: 'string' },
+              summary: { type: 'string' },
+            },
+            additionalProperties: true,
+          },
         },
         required: ['caseId', 'sourceEvent', 'changeId', 'sourceType', 'intent', 'diffRef'],
         additionalProperties: false,
@@ -197,11 +247,11 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       parameters: {
         type: 'object',
         properties: {
-          status: { type: 'string', enum: ['OBSERVING', 'EXEMPT', 'GRADUATED'] },
-          clauseRef: { type: 'string' },
-          targetObject: { type: 'string' },
-          operation: { type: 'string' },
-          at: { type: 'string' },
+          status: { type: 'string', enum: ['OBSERVING', 'EXEMPT', 'GRADUATED'], description: 'Filter by case status.' },
+          clauseRef: { type: 'string', description: 'Filter by specification clause reference.' },
+          targetObject: { type: 'string', description: 'Target object name for precedent lookup.' },
+          operation: { type: 'string', description: 'Operation name for precedent lookup.' },
+          at: { type: 'string', description: 'ISO-8601 timestamp for active precedent lookup.' },
         },
         additionalProperties: false,
       },
@@ -250,12 +300,50 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       parameters: {
         type: 'object',
         properties: {
-          mode: { type: 'string', enum: ['hotfix', 'case_ready'] },
-          change: { type: 'object' },
-          authorization: { type: ['object', 'null'] },
-          targetObject: { type: 'string' },
-          operation: { type: 'string' },
-          commonConstraint: { type: 'string' },
+          mode: { type: 'string', enum: ['hotfix', 'case_ready'], description: 'Audit evaluation mode.' },
+          change: {
+            type: 'object',
+            description: 'Observed change record (required when mode=hotfix).',
+            properties: {
+              project: { type: 'string' },
+              worktree: { type: 'string' },
+              baseline: { type: 'string' },
+              target: { type: 'string' },
+              observedAt: { type: 'string' },
+              actor: { type: 'string' },
+              subject: { type: 'string' },
+              path: { type: 'string' },
+              clause: { type: 'string' },
+            },
+            required: ['project', 'worktree', 'baseline', 'target', 'observedAt', 'path', 'clause'],
+            additionalProperties: true,
+          },
+          authorization: {
+            type: 'object',
+            description: 'Authorization evidence if any; omit when no authorization exists.',
+            properties: {
+              id: { type: 'string' },
+              sourceType: { type: 'string' },
+              fixtureVerified: { type: 'boolean' },
+              observedAt: { type: 'string' },
+              role: { type: 'string' },
+              decision: { type: 'string' },
+              scope: { type: 'string' },
+              effect: {
+                type: 'string',
+                enum: ['approve_new_behavior', 'retain_existing_clause', 'temporary_emergency', 'undecided'],
+              },
+              validFrom: { type: 'string' },
+              validUntil: { type: 'string' },
+              revoked: { type: 'boolean' },
+              additionalEvidence: { type: 'string' },
+              recordCheck: { type: 'string' },
+            },
+            additionalProperties: true,
+          },
+          targetObject: { type: 'string', description: 'Target object for precedent lookup.' },
+          operation: { type: 'string', description: 'Operation for precedent lookup.' },
+          commonConstraint: { type: 'string', description: 'Shared constraint candidate when mode=case_ready.' },
         },
         required: ['mode'],
         additionalProperties: false,
