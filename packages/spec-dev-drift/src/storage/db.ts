@@ -78,13 +78,13 @@ export class StateDatabase {
     this.inTransaction(() => {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS projects (
-          project_id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
           project_root TEXT NOT NULL,
           worktree_id TEXT NOT NULL,
           worktree_root TEXT NOT NULL,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
-          UNIQUE(project_id, worktree_id)
+          PRIMARY KEY (project_id, worktree_id)
         );
 
         CREATE TABLE IF NOT EXISTS proposals (
@@ -95,7 +95,7 @@ export class StateDatabase {
           current_revision INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
-          FOREIGN KEY (project_id) REFERENCES projects(project_id)
+          FOREIGN KEY (project_id, worktree_id) REFERENCES projects(project_id, worktree_id)
         );
 
         CREATE INDEX IF NOT EXISTS idx_proposals_project_worktree

@@ -83,7 +83,7 @@ function myersDiffTokens(a: readonly LineToken[], b: readonly LineToken[]): Edit
   const midBEnd = b.length - suffix
 
   if (midAStart < midAEnd || midBStart < midBEnd) {
-    diffRange(a, midAStart, midAEnd, b, midBStart, midBEnd, ops)
+    myersForwardTrace(a, midAStart, midAEnd, b, midBStart, midBEnd, ops)
   }
 
   for (let i = 0; i < suffix; i += 1) {
@@ -95,7 +95,10 @@ function myersDiffTokens(a: readonly LineToken[], b: readonly LineToken[]): Edit
   return ops
 }
 
-function diffRange(
+/**
+ * Standard forward greedy Myers algorithm with trace backtracking: O((N+M)*D).
+ */
+function myersForwardTrace(
   a: readonly LineToken[],
   aStart: number,
   aEnd: number,
@@ -106,7 +109,6 @@ function diffRange(
 ): void {
   const n = aEnd - aStart
   const m = bEnd - bStart
-
   if (n === 0) {
     for (let j = bStart; j < bEnd; j += 1) {
       out.push({ kind: 'add', oldIndex: null, newIndex: j })
@@ -120,124 +122,72 @@ function diffRange(
     return
   }
 
-  const snake = findMiddleSnake(a, aStart, aEnd, b, bStart, bEnd)
-  if (!snake) {
-    for (let i = aStart; i < aEnd; i += 1) {
-      out.push({ kind: 'del', oldIndex: i, newIndex: null })
-    }
-    for (let j = bStart; j < bEnd; j += 1) {
-      out.push({ kind: 'add', oldIndex: null, newIndex: j })
-    }
-    return
-  }
+  const maxD = n + m
+  const offset = maxD
+  const v = new Int32Array(2 * maxD + 1)
+  v.fill(-1)
+  v[offset + 1] = 0
+  const trace: Int32Array[] = []
 
-  diffRange(a, aStart, snake.xStart, b, bStart, snake.yStart, out)
-  for (let k = 0; k < snake.xEnd - snake.xStart; k += 1) {
-    out.push({ kind: 'eq', oldIndex: snake.xStart + k, newIndex: snake.yStart + k })
-  }
-  diffRange(a, snake.xEnd, aEnd, b, snake.yEnd, bEnd, out)
-}
-
-interface Snake {
-  readonly xStart: number
-  readonly yStart: number
-  readonly xEnd: number
-  readonly yEnd: number
-}
-
-function findMiddleSnake(
-  a: readonly LineToken[],
-  aStart: number,
-  aEnd: number,
-  b: readonly LineToken[],
-  bStart: number,
-  bEnd: number,
-): Snake | null {
-  const n = aEnd - aStart
-  const m = bEnd - bStart
-  const delta = n - m
-  const odd = (delta & 1) !== 0
-  const maxD = Math.ceil((n + m) / 2)
-  const offset = maxD + 1
-  const size = 2 * maxD + 3
-
-  const vf = new Int32Array(size)
-  const vb = new Int32Array(size)
-  vf.fill(-1)
-  vb.fill(-1)
-  vf[offset + 1] = 0
-  vb[offset + 1] = 0
-
-  for (let d = 0; d <= maxD; d += 1) {
-    // Forward pass
+  let finalD = 0
+  outer: for (let d = 0; d <= maxD; d += 1) {
+    trace.push(v.slice())
     for (let k = -d; k <= d; k += 2) {
       let x: number
-      if (k === -d || (k !== d && vf[offset + k - 1] < vf[offset + k + 1])) {
-        x = vf[offset + k + 1]
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1]
       } else {
-        x = vf[offset + k - 1] + 1
+        x = v[offset + k - 1] + 1
       }
       let y = x - k
-      const x0 = x
-      const y0 = y
       while (x < n && y < m && a[aStart + x].raw === b[bStart + y].raw) {
         x += 1
         y += 1
       }
-      vf[offset + k] = x
-
-      if (odd) {
-        const bk = delta - k
-        if (bk >= -(d - 1) && bk <= d - 1) {
-          const bx = n - vb[offset + bk]
-          if (x >= bx) {
-            return {
-              xStart: aStart + x0,
-              yStart: bStart + y0,
-              xEnd: aStart + x,
-              yEnd: bStart + y,
-            }
-          }
-        }
-      }
-    }
-
-    // Backward pass
-    for (let k = -d; k <= d; k += 2) {
-      let xRev: number
-      if (k === -d || (k !== d && vb[offset + k - 1] < vb[offset + k + 1])) {
-        xRev = vb[offset + k + 1]
-      } else {
-        xRev = vb[offset + k - 1] + 1
-      }
-      let yRev = xRev - k
-      const xEndRel = n - xRev
-      const yEndRel = m - yRev
-      while (xRev < n && yRev < m && a[aEnd - 1 - xRev].raw === b[bEnd - 1 - yRev].raw) {
-        xRev += 1
-        yRev += 1
-      }
-      vb[offset + k] = xRev
-
-      if (!odd) {
-        const fk = delta - k
-        if (fk >= -d && fk <= d) {
-          const fx = vf[offset + fk]
-          const bx = n - xRev
-          if (fx >= bx) {
-            return {
-              xStart: aStart + (n - xRev),
-              yStart: bStart + (m - yRev),
-              xEnd: aStart + xEndRel,
-              yEnd: bStart + yEndRel,
-            }
-          }
-        }
+      v[offset + k] = x
+      if (x >= n && y >= m) {
+        finalD = d
+        break outer
       }
     }
   }
 
-  return null
+  // Backtrack from (n, m) through trace[finalD .. 0]
+  const reversed: EditOp[] = []
+  let x = n
+  let y = m
+  for (let d = finalD; d >= 0; d -= 1) {
+    const vPrev = trace[d]
+    const k = x - y
+    let prevK: number
+    if (k === -d || (k !== d && vPrev[offset + k - 1] < vPrev[offset + k + 1])) {
+      prevK = k + 1
+    } else {
+      prevK = k - 1
+    }
+    const prevX = vPrev[offset + prevK]
+    const prevY = prevX - prevK
+
+    while (x > prevX && y > prevY) {
+      x -= 1
+      y -= 1
+      reversed.push({ kind: 'eq', oldIndex: aStart + x, newIndex: bStart + y })
+    }
+
+    if (d > 0) {
+      if (x === prevX) {
+        y -= 1
+        reversed.push({ kind: 'add', oldIndex: null, newIndex: bStart + y })
+      } else {
+        x -= 1
+        reversed.push({ kind: 'del', oldIndex: aStart + x, newIndex: null })
+      }
+    }
+  }
+
+  for (let i = reversed.length - 1; i >= 0; i -= 1) {
+    out.push(reversed[i])
+  }
 }
 
 function renderHunkHeader(oldStart: number, oldCount: number, newStart: number, newCount: number): string {
@@ -301,7 +251,14 @@ export function createUnifiedDiff(
   }
 
   if (changeIndices.length === 0) {
-    return { path, headerFrom, headerTo, hunks: [], patch: '' }
+    // Empty file creation (null -> '') or deletion ('' -> null) still changes existence.
+    return {
+      path,
+      headerFrom,
+      headerTo,
+      hunks: [],
+      patch: `--- ${headerFrom}\n+++ ${headerTo}\n`,
+    }
   }
 
   const groups: Array<{ start: number; end: number }> = []

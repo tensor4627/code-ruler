@@ -1,0 +1,899 @@
+import { randomUUID } from 'node:crypto'
+import {
+  computePathId,
+  computeReviewDigest,
+  sha256Hex,
+  shortDigestCode,
+  type FileChangeOp,
+} from '../core/digest.ts'
+import type { RevisionState, StateDatabase } from '../storage/db.ts'
+import { createUnifiedDiff, type DiffHunk } from './diff.ts'
+import { captureWorktreeSnapshot, validateUtf8TextBytes, type UnsupportedReason } from './snapshot.ts'
+
+export interface ProjectBinding {
+  readonly projectRoot: string
+  readonly worktreeRoot: string
+}
+
+export interface FileChangeInput {
+  readonly path: string
+  readonly afterText: string | null
+}
+
+export interface CreateProposalInput extends ProjectBinding {
+  readonly proposalId?: string
+  readonly title: string
+  readonly rationale: string
+  readonly evidenceVersion: string
+  readonly changes: readonly FileChangeInput[]
+  readonly requestReviewNow?: boolean
+}
+
+export interface ReviseProposalInput extends ProjectBinding {
+  readonly proposalId: string
+  readonly rationale: string
+  readonly evidenceVersion: string
+  readonly changes: readonly FileChangeInput[]
+  readonly requestReviewNow?: boolean
+}
+
+export type DecisionChoice = 'approve' | 'return' | 'reject'
+
+export interface DecideInput extends ProjectBinding {
+  readonly proposalId: string
+  readonly revision: number
+  readonly digest: string
+  readonly decision: DecisionChoice
+  readonly comment?: string
+  readonly source: Record<string, unknown>
+  readonly opId: string
+}
+
+export interface ReviewFileView {
+  readonly path: string
+  readonly op: FileChangeOp
+  readonly beforeExists: boolean
+  readonly afterExists: boolean
+  readonly beforeSha: string | null
+  readonly afterSha: string | null
+  readonly beforeText: string | null
+  readonly afterText: string | null
+  readonly diffPatch: string
+  readonly hunks: readonly DiffHunk[]
+}
+
+export interface StoredDecisionView {
+  readonly decisionId: string
+  readonly decision: DecisionChoice
+  readonly comment: string
+  readonly source: Record<string, unknown>
+  readonly opId: string
+  readonly decidedAt: string
+}
+
+export interface ReviewView {
+  readonly proposalId: string
+  readonly revisionId: string
+  readonly title: string
+  readonly projectId: string
+  readonly worktreeId: string
+  readonly revision: number
+  readonly state: RevisionState
+  readonly rationale: string
+  readonly evidenceVersion: string
+  readonly reviewDigest: string
+  readonly shortCode: string
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly files: readonly ReviewFileView[]
+  readonly combinedPatch: string
+  readonly decision: StoredDecisionView | null
+}
+
+export type ProposalWriteResult =
+  | { readonly ok: true; readonly review: ReviewView }
+  | {
+      readonly ok: false
+      readonly kind: 'unsupported_file' | 'invalid_input' | 'not_found'
+      readonly message: string
+      readonly unsupported?: ReadonlyArray<{ readonly path: string; readonly reason: UnsupportedReason; readonly detail: string }>
+    }
+
+export type DecideResult =
+  | {
+      readonly ok: true
+      readonly idempotent: boolean
+      readonly decisionId: string
+      readonly proposalId: string
+      readonly revisionId: string
+      readonly revision: number
+      readonly state: RevisionState
+      readonly reviewDigest: string
+    }
+  | {
+      readonly ok: false
+      readonly kind: 'invalid_input' | 'not_found' | 'stale' | 'already_decided' | 'digest_mismatch'
+      readonly message: string
+      readonly currentState?: RevisionState
+      readonly expectedDigest?: string
+      readonly existingDecision?: StoredDecisionView
+    }
+
+export type ResolveShortCodeResult =
+  | { readonly ok: true; readonly proposalId: string; readonly revisionId: string; readonly revision: number; readonly reviewDigest: string; readonly state: RevisionState }
+  | { readonly ok: false; readonly kind: 'not_found' | 'ambiguous'; readonly message: string }
+
+interface PreparedFileChange {
+  readonly path: string
+  readonly op: FileChangeOp
+  readonly beforeExists: boolean
+  readonly afterExists: boolean
+  readonly beforeSha: string | null
+  readonly afterSha: string | null
+  readonly beforeBlob: Buffer | null
+  readonly afterBlob: Buffer | null
+  readonly diffPatch: string
+}
+
+function decisionToRevisionState(choice: DecisionChoice): RevisionState {
+  if (choice === 'approve') return 'approved'
+  if (choice === 'return') return 'returned'
+  return 'rejected'
+}
+
+export class ProposalService {
+  private readonly storage: StateDatabase
+
+  constructor(storage: StateDatabase) {
+    this.storage = storage
+  }
+
+  ensureProject(binding: ProjectBinding): { readonly projectId: string; readonly worktreeId: string } {
+    const projectId = computePathId(binding.projectRoot)
+    const worktreeId = computePathId(binding.worktreeRoot)
+    const now = new Date().toISOString()
+
+    this.storage.inTransaction(() => {
+      this.storage.db
+        .prepare(
+          `INSERT INTO projects (project_id, project_root, worktree_id, worktree_root, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(project_id, worktree_id) DO UPDATE SET
+             project_root = excluded.project_root,
+             worktree_root = excluded.worktree_root,
+             updated_at = excluded.updated_at`,
+        )
+        .run(projectId, binding.projectRoot, worktreeId, binding.worktreeRoot, now, now)
+    })
+
+    return { projectId, worktreeId }
+  }
+
+  private prepareChanges(
+    worktreeRoot: string,
+    changes: readonly FileChangeInput[],
+  ):
+    | { readonly ok: true; readonly prepared: PreparedFileChange[] }
+    | {
+        readonly ok: false
+        readonly kind: 'unsupported_file' | 'invalid_input'
+        readonly message: string
+        readonly unsupported?: ReadonlyArray<{ readonly path: string; readonly reason: UnsupportedReason; readonly detail: string }>
+      } {
+    if (!Array.isArray(changes) || changes.length === 0) {
+      return { ok: false, kind: 'invalid_input', message: 'At least one file change is required.' }
+    }
+
+    const seenPaths = new Set<string>()
+    const unsupported: Array<{ path: string; reason: UnsupportedReason; detail: string }> = []
+    const prepared: PreparedFileChange[] = []
+
+    for (const change of changes) {
+      const snap = captureWorktreeSnapshot(worktreeRoot, change.path)
+      if (snap.status === 'unsupported') {
+        unsupported.push({ path: snap.path, reason: snap.reason, detail: snap.detail })
+        continue
+      }
+      if (seenPaths.has(snap.path)) {
+        return { ok: false, kind: 'invalid_input', message: `Duplicate target path in proposal: ${snap.path}` }
+      }
+      seenPaths.add(snap.path)
+
+      let afterBlob: Buffer | null = null
+      let afterSha: string | null = null
+      if (change.afterText !== null) {
+        const candidateBytes = Buffer.from(change.afterText, 'utf8')
+        const check = validateUtf8TextBytes(candidateBytes)
+        if (!check.ok) {
+          unsupported.push({ path: snap.path, reason: check.reason, detail: check.detail })
+          continue
+        }
+        afterBlob = candidateBytes
+        afterSha = sha256Hex(candidateBytes)
+      }
+
+      if (!snap.exists && afterBlob === null) {
+        return {
+          ok: false,
+          kind: 'invalid_input',
+          message: `Cannot delete non-existent file: ${snap.path}`,
+        }
+      }
+
+      const op: FileChangeOp = !snap.exists
+        ? 'add'
+        : afterBlob === null
+          ? 'delete'
+          : 'modify'
+
+      const diff = createUnifiedDiff(snap.path, snap.text, change.afterText)
+
+      prepared.push({
+        path: snap.path,
+        op,
+        beforeExists: snap.exists,
+        afterExists: afterBlob !== null,
+        beforeSha: snap.sha256,
+        afterSha,
+        beforeBlob: snap.bytes,
+        afterBlob,
+        diffPatch: diff.patch,
+      })
+    }
+
+    if (unsupported.length > 0) {
+      return {
+        ok: false,
+        kind: 'unsupported_file',
+        message: `Unsupported file(s) in proposal: ${unsupported.map((u) => `${u.path} (${u.reason})`).join(', ')}`,
+        unsupported,
+      }
+    }
+
+    prepared.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    return { ok: true, prepared }
+  }
+
+  createProposal(input: CreateProposalInput): ProposalWriteResult {
+    const prep = this.prepareChanges(input.worktreeRoot, input.changes)
+    if (!prep.ok) return prep
+
+    const { projectId, worktreeId } = this.ensureProject(input)
+    const proposalId = input.proposalId?.trim() || `SP-${randomUUID().slice(0, 8)}`
+    const revision = 1
+    const revisionId = `${proposalId}@${revision}`
+    const state: RevisionState = input.requestReviewNow === false ? 'draft' : 'pending_review'
+    const now = new Date().toISOString()
+
+    const reviewDigest = computeReviewDigest({
+      projectId,
+      worktreeId,
+      proposalId,
+      revision,
+      files: prep.prepared.map((f) => ({
+        path: f.path,
+        op: f.op,
+        beforeSha: f.beforeSha,
+        afterSha: f.afterSha,
+      })),
+      rationale: input.rationale,
+      evidenceVersion: input.evidenceVersion,
+    })
+    const shortCode = shortDigestCode(reviewDigest)
+
+    this.storage.inTransaction(() => {
+      this.storage.db
+        .prepare(
+          `INSERT INTO proposals (proposal_id, project_id, worktree_id, title, current_revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(proposalId, projectId, worktreeId, input.title, revision, now, now)
+
+      this.insertRevisionRows({
+        revisionId,
+        proposalId,
+        projectId,
+        worktreeId,
+        revision,
+        state,
+        rationale: input.rationale,
+        evidenceVersion: input.evidenceVersion,
+        reviewDigest,
+        shortCode,
+        now,
+        files: prep.prepared,
+      })
+    })
+
+    const review = this.getReview({ projectRoot: input.projectRoot, worktreeRoot: input.worktreeRoot, proposalId, revision })
+    if (!review) {
+      throw new Error('Failed to load newly created proposal revision.')
+    }
+    return { ok: true, review }
+  }
+
+  reviseProposal(input: ReviseProposalInput): ProposalWriteResult {
+    const prep = this.prepareChanges(input.worktreeRoot, input.changes)
+    if (!prep.ok) return prep
+
+    const projectId = computePathId(input.projectRoot)
+    const worktreeId = computePathId(input.worktreeRoot)
+    const now = new Date().toISOString()
+
+    let createdRevision = 0
+
+    const txResult = this.storage.inTransaction<'ok' | 'not_found'>(() => {
+      const proposal = this.storage.db
+        .prepare(
+          `SELECT proposal_id, current_revision FROM proposals
+           WHERE proposal_id = ? AND project_id = ? AND worktree_id = ?`,
+        )
+        .get(input.proposalId, projectId, worktreeId) as
+        | { proposal_id: string; current_revision: number }
+        | undefined
+
+      if (!proposal) return 'not_found'
+
+      // Supersede any open pending_review or draft revisions for this proposal.
+      this.storage.db
+        .prepare(
+          `UPDATE revisions SET state = 'superseded', updated_at = ?
+           WHERE proposal_id = ? AND state IN ('draft', 'pending_review')`,
+        )
+        .run(now, input.proposalId)
+
+      createdRevision = proposal.current_revision + 1
+      const revisionId = `${input.proposalId}@${createdRevision}`
+      const state: RevisionState = input.requestReviewNow === false ? 'draft' : 'pending_review'
+      const reviewDigest = computeReviewDigest({
+        projectId,
+        worktreeId,
+        proposalId: input.proposalId,
+        revision: createdRevision,
+        files: prep.prepared.map((f) => ({
+          path: f.path,
+          op: f.op,
+          beforeSha: f.beforeSha,
+          afterSha: f.afterSha,
+        })),
+        rationale: input.rationale,
+        evidenceVersion: input.evidenceVersion,
+      })
+      const shortCode = shortDigestCode(reviewDigest)
+
+      this.storage.db
+        .prepare('UPDATE proposals SET current_revision = ?, updated_at = ? WHERE proposal_id = ?')
+        .run(createdRevision, now, input.proposalId)
+
+      this.insertRevisionRows({
+        revisionId,
+        proposalId: input.proposalId,
+        projectId,
+        worktreeId,
+        revision: createdRevision,
+        state,
+        rationale: input.rationale,
+        evidenceVersion: input.evidenceVersion,
+        reviewDigest,
+        shortCode,
+        now,
+        files: prep.prepared,
+      })
+
+      return 'ok'
+    })
+
+    if (txResult === 'not_found') {
+      return {
+        ok: false,
+        kind: 'not_found',
+        message: `Proposal ${input.proposalId} not found in bound project/worktree.`,
+      }
+    }
+
+    const review = this.getReview({
+      projectRoot: input.projectRoot,
+      worktreeRoot: input.worktreeRoot,
+      proposalId: input.proposalId,
+      revision: createdRevision,
+    })
+    if (!review) {
+      throw new Error('Failed to load newly revised proposal revision.')
+    }
+    return { ok: true, review }
+  }
+
+  private insertRevisionRows(args: {
+    readonly revisionId: string
+    readonly proposalId: string
+    readonly projectId: string
+    readonly worktreeId: string
+    readonly revision: number
+    readonly state: RevisionState
+    readonly rationale: string
+    readonly evidenceVersion: string
+    readonly reviewDigest: string
+    readonly shortCode: string
+    readonly now: string
+    readonly files: readonly PreparedFileChange[]
+  }): void {
+    this.storage.db
+      .prepare(
+        `INSERT INTO revisions (
+          revision_id, proposal_id, project_id, worktree_id, revision, state,
+          rationale, evidence_version, review_digest, short_code, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        args.revisionId,
+        args.proposalId,
+        args.projectId,
+        args.worktreeId,
+        args.revision,
+        args.state,
+        args.rationale,
+        args.evidenceVersion,
+        args.reviewDigest,
+        args.shortCode,
+        args.now,
+        args.now,
+      )
+
+    const insertFile = this.storage.db.prepare(
+      `INSERT INTO revision_files (
+        revision_id, path, op, before_exists, after_exists,
+        before_sha, after_sha, before_blob, after_blob, diff_patch
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    for (const f of args.files) {
+      insertFile.run(
+        args.revisionId,
+        f.path,
+        f.op,
+        f.beforeExists ? 1 : 0,
+        f.afterExists ? 1 : 0,
+        f.beforeSha,
+        f.afterSha,
+        f.beforeBlob,
+        f.afterBlob,
+        f.diffPatch,
+      )
+    }
+  }
+
+  requestReview(input: ProjectBinding & { readonly proposalId: string; readonly revision?: number }):
+    | { readonly ok: true; readonly review: ReviewView }
+    | { readonly ok: false; readonly kind: 'not_found' | 'invalid_state'; readonly message: string } {
+    const projectId = computePathId(input.projectRoot)
+    const worktreeId = computePathId(input.worktreeRoot)
+    const now = new Date().toISOString()
+
+    let targetRevision = input.revision
+    const outcome = this.storage.inTransaction<'ok' | 'not_found' | 'invalid_state'>(() => {
+      const proposal = this.storage.db
+        .prepare(
+          `SELECT current_revision FROM proposals
+           WHERE proposal_id = ? AND project_id = ? AND worktree_id = ?`,
+        )
+        .get(input.proposalId, projectId, worktreeId) as { current_revision: number } | undefined
+      if (!proposal) return 'not_found'
+
+      targetRevision = targetRevision ?? proposal.current_revision
+      const rev = this.storage.db
+        .prepare(
+          `SELECT revision_id, state FROM revisions
+           WHERE proposal_id = ? AND revision = ? AND project_id = ? AND worktree_id = ?`,
+        )
+        .get(input.proposalId, targetRevision, projectId, worktreeId) as
+        | { revision_id: string; state: RevisionState }
+        | undefined
+      if (!rev) return 'not_found'
+      if (rev.state !== 'draft' && rev.state !== 'pending_review') return 'invalid_state'
+
+      if (rev.state === 'draft') {
+        this.storage.db
+          .prepare(`UPDATE revisions SET state = 'pending_review', updated_at = ? WHERE revision_id = ?`)
+          .run(now, rev.revision_id)
+      }
+      return 'ok'
+    })
+
+    if (outcome === 'not_found') {
+      return { ok: false, kind: 'not_found', message: 'Proposal revision not found.' }
+    }
+    if (outcome === 'invalid_state') {
+      return { ok: false, kind: 'invalid_state', message: 'Only draft revisions can enter review.' }
+    }
+
+    const review = this.getReview({
+      projectRoot: input.projectRoot,
+      worktreeRoot: input.worktreeRoot,
+      proposalId: input.proposalId,
+      revision: targetRevision,
+    })
+    return { ok: true, review: review! }
+  }
+
+  getReview(input: ProjectBinding & { readonly proposalId: string; readonly revision?: number }): ReviewView | null {
+    const projectId = computePathId(input.projectRoot)
+    const worktreeId = computePathId(input.worktreeRoot)
+
+    const proposal = this.storage.db
+      .prepare(
+        `SELECT proposal_id, title, current_revision FROM proposals
+         WHERE proposal_id = ? AND project_id = ? AND worktree_id = ?`,
+      )
+      .get(input.proposalId, projectId, worktreeId) as
+      | { proposal_id: string; title: string; current_revision: number }
+      | undefined
+    if (!proposal) return null
+
+    const targetRev = input.revision ?? proposal.current_revision
+    const rev = this.storage.db
+      .prepare(
+        `SELECT revision_id, revision, state, rationale, evidence_version, review_digest, short_code, created_at, updated_at
+         FROM revisions
+         WHERE proposal_id = ? AND revision = ? AND project_id = ? AND worktree_id = ?`,
+      )
+      .get(input.proposalId, targetRev, projectId, worktreeId) as
+      | {
+          revision_id: string
+          revision: number
+          state: RevisionState
+          rationale: string
+          evidence_version: string
+          review_digest: string
+          short_code: string
+          created_at: string
+          updated_at: string
+        }
+      | undefined
+    if (!rev) return null
+
+    const fileRows = this.storage.db
+      .prepare(
+        `SELECT path, op, before_exists, after_exists, before_sha, after_sha, before_blob, after_blob, diff_patch
+         FROM revision_files WHERE revision_id = ? ORDER BY path ASC`,
+      )
+      .all(rev.revision_id) as Array<{
+      path: string
+      op: FileChangeOp
+      before_exists: number
+      after_exists: number
+      before_sha: string | null
+      after_sha: string | null
+      before_blob: Uint8Array | null
+      after_blob: Uint8Array | null
+      diff_patch: string
+    }>
+
+    const files: ReviewFileView[] = fileRows.map((row) => {
+      const beforeText = row.before_blob ? Buffer.from(row.before_blob).toString('utf8') : null
+      const afterText = row.after_blob ? Buffer.from(row.after_blob).toString('utf8') : null
+      const diff = createUnifiedDiff(row.path, beforeText, afterText)
+      return {
+        path: row.path,
+        op: row.op,
+        beforeExists: row.before_exists === 1,
+        afterExists: row.after_exists === 1,
+        beforeSha: row.before_sha,
+        afterSha: row.after_sha,
+        beforeText,
+        afterText,
+        diffPatch: row.diff_patch,
+        hunks: diff.hunks,
+      }
+    })
+
+    const decRow = this.storage.db
+      .prepare(
+        `SELECT decision_id, decision, comment, source_json, op_id, decided_at
+         FROM decisions WHERE revision_id = ?`,
+      )
+      .get(rev.revision_id) as
+      | {
+          decision_id: string
+          decision: DecisionChoice
+          comment: string
+          source_json: string
+          op_id: string
+          decided_at: string
+        }
+      | undefined
+
+    return {
+      proposalId: proposal.proposal_id,
+      revisionId: rev.revision_id,
+      title: proposal.title,
+      projectId,
+      worktreeId,
+      revision: rev.revision,
+      state: rev.state,
+      rationale: rev.rationale,
+      evidenceVersion: rev.evidence_version,
+      reviewDigest: rev.review_digest,
+      shortCode: rev.short_code,
+      createdAt: rev.created_at,
+      updatedAt: rev.updated_at,
+      files,
+      combinedPatch: files.map((f) => f.diffPatch).join(''),
+      decision: decRow
+        ? {
+            decisionId: decRow.decision_id,
+            decision: decRow.decision,
+            comment: decRow.comment,
+            source: JSON.parse(decRow.source_json) as Record<string, unknown>,
+            opId: decRow.op_id,
+            decidedAt: decRow.decided_at,
+          }
+        : null,
+    }
+  }
+
+  listProposals(binding: ProjectBinding): Array<{
+    readonly proposalId: string
+    readonly title: string
+    readonly currentRevision: number
+    readonly state: RevisionState
+    readonly reviewDigest: string
+    readonly shortCode: string
+  }> {
+    const projectId = computePathId(binding.projectRoot)
+    const worktreeId = computePathId(binding.worktreeRoot)
+    const rows = this.storage.db
+      .prepare(
+        `SELECT p.proposal_id, p.title, p.current_revision, r.state, r.review_digest, r.short_code
+         FROM proposals p
+         JOIN revisions r ON r.proposal_id = p.proposal_id AND r.revision = p.current_revision
+         WHERE p.project_id = ? AND p.worktree_id = ?
+         ORDER BY p.created_at ASC`,
+      )
+      .all(projectId, worktreeId) as Array<{
+      proposal_id: string
+      title: string
+      current_revision: number
+      state: RevisionState
+      review_digest: string
+      short_code: string
+    }>
+
+    return rows.map((r) => ({
+      proposalId: r.proposal_id,
+      title: r.title,
+      currentRevision: r.current_revision,
+      state: r.state,
+      reviewDigest: r.review_digest,
+      shortCode: r.short_code,
+    }))
+  }
+
+  resolveShortCode(binding: ProjectBinding & { readonly prefix: string }): ResolveShortCodeResult {
+    const normalized = inputPrefixNormalize(binding.prefix)
+    if (!normalized || normalized.length < 8) {
+      return {
+        ok: false,
+        kind: 'ambiguous',
+        message: 'Short code prefix must be at least 8 hexadecimal characters.',
+      }
+    }
+
+    const projectId = computePathId(binding.projectRoot)
+    const worktreeId = computePathId(binding.worktreeRoot)
+
+    const matches = this.storage.db
+      .prepare(
+        `SELECT proposal_id, revision_id, revision, review_digest, state
+         FROM revisions
+         WHERE project_id = ? AND worktree_id = ? AND review_digest LIKE ?`,
+      )
+      .all(projectId, worktreeId, `${normalized}%`) as Array<{
+      proposal_id: string
+      revision_id: string
+      revision: number
+      review_digest: string
+      state: RevisionState
+    }>
+
+    if (matches.length === 0) {
+      return { ok: false, kind: 'not_found', message: `No revision matches digest prefix ${normalized}.` }
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        kind: 'ambiguous',
+        message: `Digest prefix ${normalized} matches ${matches.length} revisions; supply full digest.`,
+      }
+    }
+
+    const m = matches[0]
+    return {
+      ok: true,
+      proposalId: m.proposal_id,
+      revisionId: m.revision_id,
+      revision: m.revision,
+      reviewDigest: m.review_digest,
+      state: m.state,
+    }
+  }
+
+  decide(input: DecideInput): DecideResult {
+    if (!input.opId || typeof input.opId !== 'string' || !input.opId.trim()) {
+      return { ok: false, kind: 'invalid_input', message: 'opId must be a non-empty string.' }
+    }
+    if (
+      typeof input.source !== 'object' ||
+      input.source === null ||
+      Array.isArray(input.source) ||
+      Object.keys(input.source).length === 0
+    ) {
+      return { ok: false, kind: 'invalid_input', message: 'source must be a non-empty object.' }
+    }
+    if (!input.digest || typeof input.digest !== 'string') {
+      return { ok: false, kind: 'invalid_input', message: 'Full reviewDigest is required.' }
+    }
+
+    const projectId = computePathId(input.projectRoot)
+    const worktreeId = computePathId(input.worktreeRoot)
+    const now = new Date().toISOString()
+
+    return this.storage.inTransaction<DecideResult>(() => {
+      // 1. Idempotency check by opId.
+      const existingByOp = this.storage.db
+        .prepare(
+          `SELECT d.decision_id, d.proposal_id, d.revision_id, d.revision, d.review_digest, r.state
+           FROM decisions d
+           JOIN revisions r ON r.revision_id = d.revision_id
+           WHERE d.op_id = ?`,
+        )
+        .get(input.opId) as
+        | {
+            decision_id: string
+            proposal_id: string
+            revision_id: string
+            revision: number
+            review_digest: string
+            state: RevisionState
+          }
+        | undefined
+
+      if (existingByOp) {
+        return {
+          ok: true,
+          idempotent: true,
+          decisionId: existingByOp.decision_id,
+          proposalId: existingByOp.proposal_id,
+          revisionId: existingByOp.revision_id,
+          revision: existingByOp.revision,
+          state: existingByOp.state,
+          reviewDigest: existingByOp.review_digest,
+        }
+      }
+
+      // 2. Locate revision scoped by project & worktree.
+      const rev = this.storage.db
+        .prepare(
+          `SELECT revision_id, state, review_digest
+           FROM revisions
+           WHERE proposal_id = ? AND revision = ? AND project_id = ? AND worktree_id = ?`,
+        )
+        .get(input.proposalId, input.revision, projectId, worktreeId) as
+        | { revision_id: string; state: RevisionState; review_digest: string }
+        | undefined
+
+      if (!rev) {
+        return {
+          ok: false,
+          kind: 'not_found',
+          message: `Revision ${input.proposalId}@${input.revision} not found in bound project/worktree.`,
+        }
+      }
+
+      // 3. Ensure revision is still pending_review.
+      if (rev.state !== 'pending_review') {
+        const existingDec = this.storage.db
+          .prepare(
+            `SELECT decision_id, decision, comment, source_json, op_id, decided_at
+             FROM decisions WHERE revision_id = ?`,
+          )
+          .get(rev.revision_id) as
+          | {
+              decision_id: string
+              decision: DecisionChoice
+              comment: string
+              source_json: string
+              op_id: string
+              decided_at: string
+            }
+          | undefined
+
+        if (existingDec) {
+          return {
+            ok: false,
+            kind: 'already_decided',
+            message: `Revision ${input.proposalId}@${input.revision} already decided (${rev.state}).`,
+            currentState: rev.state,
+            existingDecision: {
+              decisionId: existingDec.decision_id,
+              decision: existingDec.decision,
+              comment: existingDec.comment,
+              source: JSON.parse(existingDec.source_json) as Record<string, unknown>,
+              opId: existingDec.op_id,
+              decidedAt: existingDec.decided_at,
+            },
+          }
+        }
+
+        return {
+          ok: false,
+          kind: 'stale',
+          message: `Revision ${input.proposalId}@${input.revision} is in state '${rev.state}' and cannot be decided.`,
+          currentState: rev.state,
+        }
+      }
+
+      // 4. Full digest verification.
+      if (input.digest !== rev.review_digest) {
+        return {
+          ok: false,
+          kind: 'digest_mismatch',
+          message: 'Provided reviewDigest does not match stored revision digest.',
+          expectedDigest: rev.review_digest,
+        }
+      }
+
+      // 5. Commit decision & update revision state atomically.
+      const decisionId = `DEC-${randomUUID().slice(0, 12)}`
+      const nextState = decisionToRevisionState(input.decision)
+
+      this.storage.db
+        .prepare(
+          `INSERT INTO decisions (
+            decision_id, proposal_id, revision_id, revision, project_id, worktree_id,
+            review_digest, decision, comment, source_json, op_id, decided_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          decisionId,
+          input.proposalId,
+          rev.revision_id,
+          input.revision,
+          projectId,
+          worktreeId,
+          rev.review_digest,
+          input.decision,
+          input.comment ?? '',
+          JSON.stringify(input.source),
+          input.opId,
+          now,
+        )
+
+      const updated = this.storage.db
+        .prepare(
+          `UPDATE revisions SET state = ?, updated_at = ?
+           WHERE revision_id = ? AND state = 'pending_review'`,
+        )
+        .run(nextState, now, rev.revision_id)
+
+      if (updated.changes !== 1) {
+        throw new Error('Concurrent revision state modification prevented decision commit.')
+      }
+
+      return {
+        ok: true,
+        idempotent: false,
+        decisionId,
+        proposalId: input.proposalId,
+        revisionId: rev.revision_id,
+        revision: input.revision,
+        state: nextState,
+        reviewDigest: rev.review_digest,
+      }
+    })
+  }
+}
+
+function inputPrefixNormalize(prefix: string): string | null {
+  const trimmed = prefix.trim().toLowerCase()
+  if (!/^[0-9a-f]+$/.test(trimmed)) return null
+  return trimmed
+}
