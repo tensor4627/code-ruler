@@ -1,7 +1,7 @@
 import { createBundledSkillProvider } from '../roles/skill-provider.ts'
 import { resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
 import { registerSddCommand } from './commands.ts'
-import type { DshPluginContext } from './dsh-types.ts'
+import { resolveHostService, type DshPluginContext } from './dsh-types.ts'
 import { M0DiagnosticsController } from './m0-diagnostics.ts'
 import { registerSddTools } from './tools.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
@@ -42,21 +42,21 @@ export function apply(ctx: DshPluginContext): void {
   registerSddCommand(ctx, getStorage, approval)
 
   // 2. Register bundled role skills (sdd-spec, sdd-dev, sdd-drift) when skills registry is mounted
-  if (ctx.skills) {
-    ctx.skills.registerProvider(createBundledSkillProvider)
-  } else if (typeof ctx.inject === 'function') {
+  if (typeof ctx.inject === 'function') {
     ctx.inject(['skills'], (skillCtx) => {
       return skillCtx.skills?.registerProvider(createBundledSkillProvider)
     })
+  } else {
+    resolveHostService(ctx, 'skills')?.registerProvider(createBundledSkillProvider)
   }
 
   // 3. Register non-authorizing model tools when tools service is mounted
-  if (ctx.tools) {
-    registerSddTools(ctx, getStorage)
-  } else if (typeof ctx.inject === 'function') {
+  if (typeof ctx.inject === 'function') {
     ctx.inject(['tools'], (toolCtx) => {
       return registerSddTools(toolCtx, getStorage)
     })
+  } else if (resolveHostService(ctx, 'tools')) {
+    registerSddTools(ctx, getStorage)
   }
 
   // 4. Gate M0 diagnostics command behind explicit environment flag

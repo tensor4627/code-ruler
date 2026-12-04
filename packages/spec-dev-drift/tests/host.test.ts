@@ -134,3 +134,86 @@ test('host exports match cordis.patch.yml, registers /sdd + skills + non-authori
     rmSync(tempData, { recursive: true, force: true })
   }
 })
+
+test('apply(ctx) never touches uninjected Cordis service getters directly and resolves via ctx.get/ctx.inject', async () => {
+  const prevDiag = process.env.SDD_M0_DIAGNOSTICS
+  delete process.env.SDD_M0_DIAGNOSTICS
+
+  try {
+    const commandsRegistered: DshCommandDefinition[] = []
+    const toolsRegistered: DshToolDefinition[] = []
+    let skillProviderRegistered: DshSkillProvider | null = null
+
+    const strictCtx = {
+      commands: {
+        register(def: DshCommandDefinition) {
+          commandsRegistered.push(def)
+          return () => {}
+        },
+      },
+      get(serviceName: string) {
+        if (serviceName === 'userQuestions') return undefined
+        return undefined
+      },
+      inject(deps: readonly string[], cb: (c: never) => void) {
+        if (deps.includes('skills')) {
+          cb({
+            skills: {
+              registerProvider(factory: () => DshSkillProvider) {
+                skillProviderRegistered = factory()
+                return () => {}
+              },
+            },
+          } as never)
+        }
+        if (deps.includes('tools')) {
+          const toolsSvc = {
+            register(def: DshToolDefinition) {
+              toolsRegistered.push(def)
+              return () => {}
+            },
+            guard: () => () => {},
+          }
+          cb({
+            get(k: string) {
+              return k === 'tools' ? toolsSvc : undefined
+            },
+          } as never)
+        }
+      },
+      get skills(): never {
+        throw new Error('cannot get property "skills" without inject')
+      },
+      get tools(): never {
+        throw new Error('cannot get property "tools" without inject')
+      },
+      get userQuestions(): never {
+        throw new Error('cannot get property "userQuestions" without inject')
+      },
+    }
+
+    apply(strictCtx as never)
+
+    assert.deepEqual(
+      commandsRegistered.map((c) => c.name),
+      ['sdd'],
+    )
+    assert.ok(skillProviderRegistered)
+    assert.equal(toolsRegistered.length, 6)
+
+    // Calling /sdd review approve without userQuestions fails closed without throwing uninjected getter error
+    const sddCmd = commandsRegistered[0]
+    const res = await sddCmd.handler({
+      commandId: 'cmd-strict',
+      agent: { id: 'root-1', session: { id: 'root-1', header: { id: 'root-1', cwd: process.cwd() } } },
+      rawInput: 'review approve SP-MISSING@1 12345678',
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    assert.equal(res.kind, 'error')
+    assert.ok(res.text?.includes('NO_PROVIDER'))
+  } finally {
+    if (prevDiag === undefined) delete process.env.SDD_M0_DIAGNOSTICS
+    else process.env.SDD_M0_DIAGNOSTICS = prevDiag
+  }
+})

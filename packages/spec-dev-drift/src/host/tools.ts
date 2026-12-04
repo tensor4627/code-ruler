@@ -2,11 +2,11 @@ import { evaluateCaseReadiness, evaluateHotfixAudit, type AuthorizationEvidence,
 import { CaseService } from '../cases/service.ts'
 import { ProposalService } from '../proposals/service.ts'
 import type { StateDatabase } from '../storage/db.ts'
-import type { DshAgentLike, DshPluginContext, DshToolDefinition, DshWorkingDirectoryService } from './dsh-types.ts'
+import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
 
 function resolveBindingFromExec(ctx: DshPluginContext, agentRaw: unknown): { projectRoot: string; worktreeRoot: string } {
   const agent = agentRaw as DshAgentLike | undefined
-  const wdService = ctx.get?.<DshWorkingDirectoryService>('workingDirectory') ?? ctx.workingDirectory
+  const wdService = resolveHostService(ctx, 'workingDirectory')
   const cwd =
     (agent?.session && wdService?.get(agent.session)) ||
     agent?.session?.header?.cwd ||
@@ -23,7 +23,7 @@ function renderJsonText(_args: unknown, value: unknown): Array<{ readonly type: 
  * IMPORTANT: `decide` and `applyApproved` are NEVER exposed as model tools.
  */
 export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateDatabase): () => void {
-  const tools = ctx.get?.<NonNullable<DshPluginContext['tools']>>('tools') ?? ctx.tools
+  const tools = resolveHostService(ctx, 'tools')
   if (!tools) return () => {}
 
   const defs: DshToolDefinition[] = [

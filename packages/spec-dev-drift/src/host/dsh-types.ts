@@ -99,9 +99,10 @@ export interface DshSkillProvider {
 
 export interface DshSkillRegistry {
   registerProvider(factory: () => DshSkillProvider): () => void
-  list?(scope?: unknown): Promise<{
+  list?(options?: unknown): Promise<readonly DshSkillCandidate[]>
+  snapshot?(options?: unknown): Promise<{
     readonly skills: readonly DshSkillCandidate[]
-    readonly incomplete?: boolean
+    readonly complete?: boolean
   }>
 }
 
@@ -222,4 +223,18 @@ export interface DshPluginContext {
   readonly get?: <T = unknown>(serviceName: string) => T | undefined
   readonly effect?: (callback: () => void | (() => void), label?: string) => void | (() => void)
   readonly on?: (event: string, listener: () => void) => () => void
+}
+
+/**
+ * Safely resolve an optional Cordis service without triggering Cordis's
+ * uninjected-property getter error on real host Context instances.
+ */
+export function resolveHostService<K extends keyof DshPluginContext & string>(
+  ctx: DshPluginContext,
+  key: K,
+): DshPluginContext[K] | undefined {
+  if (typeof ctx.get === 'function') {
+    return ctx.get<DshPluginContext[K]>(key)
+  }
+  return ctx[key]
 }

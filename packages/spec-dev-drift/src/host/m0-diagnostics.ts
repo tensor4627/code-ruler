@@ -6,12 +6,10 @@ import { ApplyService } from '../proposals/apply.ts'
 import { ProposalService } from '../proposals/service.ts'
 import { DRIFT_ALLOWED_TOOLS, evaluateDriftToolGuard } from '../roles/drift-guard.ts'
 import { resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
-import type {
-  DshAgentPresetsRegistry,
-  DshCommandInvocation,
-  DshPluginContext,
-  DshSkillRegistry,
-  DshToolsService,
+import {
+  resolveHostService,
+  type DshCommandInvocation,
+  type DshPluginContext,
 } from './dsh-types.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
@@ -264,13 +262,14 @@ export class M0DiagnosticsController {
   private async runDriftAuditProbe(
     ctx: DshPluginContext,
   ): Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> {
-    const skills = ctx.get?.<DshSkillRegistry>('skills') ?? ctx.skills
-    const agentPresets = ctx.get?.<DshAgentPresetsRegistry>('agentPresets') ?? ctx.agentPresets
-    const tools = ctx.get?.<DshToolsService>('tools') ?? ctx.tools
+    const skills = resolveHostService(ctx, 'skills')
+    const agentPresets = resolveHostService(ctx, 'agentPresets')
+    const tools = resolveHostService(ctx, 'tools')
 
-    const skillNames = skills?.list
-      ? (await skills.list()).skills.map((s) => s.name).filter((n) => n.startsWith('sdd-'))
-      : []
+    const listedSkills = skills?.list ? await skills.list() : []
+    const skillNames = (Array.isArray(listedSkills) ? listedSkills : [])
+      .map((s) => s.name)
+      .filter((n) => n.startsWith('sdd-'))
 
     let driftPresetStatus: { id: string; broken?: string } | null = null
     let compositions: ReadonlyArray<{ id: string; modules: readonly unknown[]; leakedServices: readonly unknown[] }> = []

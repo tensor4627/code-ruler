@@ -6,12 +6,12 @@ import { ProposalService, type DecisionChoice } from '../proposals/service.ts'
 import { exportReviewHtml } from '../review/html-renderer.ts'
 import { routeTask, type TaskKind } from '../roles/router.ts'
 import type { StateDatabase } from '../storage/db.ts'
-import type {
-  DshAgentLike,
-  DshCommandInvocation,
-  DshCommandResult,
-  DshPluginContext,
-  DshWorkingDirectoryService,
+import {
+  resolveHostService,
+  type DshAgentLike,
+  type DshCommandInvocation,
+  type DshCommandResult,
+  type DshPluginContext,
 } from './dsh-types.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
@@ -20,7 +20,7 @@ function resolveBindingFromInvocation(
   invocation: DshCommandInvocation,
 ): { readonly projectRoot: string; readonly worktreeRoot: string } {
   const agent = invocation.agent as DshAgentLike | undefined
-  const wdService = ctx.get?.<DshWorkingDirectoryService>('workingDirectory') ?? ctx.workingDirectory
+  const wdService = resolveHostService(ctx, 'workingDirectory')
   const cwd =
     (agent?.session && wdService?.get(agent.session)) ||
     agent?.session?.header?.cwd ||

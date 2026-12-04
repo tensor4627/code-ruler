@@ -5,12 +5,11 @@ import {
   type DecisionChoice,
   type ProjectBinding,
 } from '../proposals/service.ts'
-import type {
-  DshAgentLike,
-  DshAgentsRegistry,
-  DshCommandInvocation,
-  DshPluginContext,
-  DshUserQuestionsService,
+import {
+  resolveHostService,
+  type DshAgentLike,
+  type DshCommandInvocation,
+  type DshPluginContext,
 } from './dsh-types.ts'
 
 export interface TrustedApprovalRequest {
@@ -50,12 +49,6 @@ export type TrustedApprovalOutcome =
       readonly message: string
     }
 
-function resolveService<T>(ctx: DshPluginContext, key: keyof DshPluginContext & string): T | undefined {
-  const fromGet = ctx.get?.<T>(key)
-  if (fromGet !== undefined) return fromGet
-  return ctx[key] as T | undefined
-}
-
 function validateLiveRootCaller(ctx: DshPluginContext, invocation: DshCommandInvocation):
   | { readonly ok: true; readonly agent: DshAgentLike }
   | { readonly ok: false; readonly code: string; readonly message: string } {
@@ -70,7 +63,7 @@ function validateLiveRootCaller(ctx: DshPluginContext, invocation: DshCommandInv
       message: 'Subagent sessions are forbidden from authorizing specification decisions.',
     }
   }
-  const agents = resolveService<DshAgentsRegistry>(ctx, 'agents')
+  const agents = resolveHostService(ctx, 'agents')
   if (agents && agents.get(agent.id) !== agent) {
     return {
       ok: false,
@@ -100,7 +93,7 @@ export class TrustedApprovalAdapter {
     }
 
     // 2. Fail closed if host userQuestions service is absent.
-    const userQuestions = resolveService<DshUserQuestionsService>(req.ctx, 'userQuestions')
+    const userQuestions = resolveHostService(req.ctx, 'userQuestions')
     if (!userQuestions) {
       return {
         ok: false,
