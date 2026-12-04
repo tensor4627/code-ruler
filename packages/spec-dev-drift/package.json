@@ -1,0 +1,36 @@
+{
+  "name": "spec-dev-drift",
+  "version": "0.1.0-dev.0",
+  "private": true,
+  "description": "Spec / Dev / Drift plugin for DeepSeek Harness 0.2.2-rc.3",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "./dist/host/index.js",
+  "exports": {
+    ".": "./dist/host/index.js"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": "0.2.2-rc.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "pack": "npm run build && npm pack --pack-destination ../../.lab/artifacts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

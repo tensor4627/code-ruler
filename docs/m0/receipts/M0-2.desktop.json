@@ -1,0 +1,9 @@
+{
+  "check": "M0-2",
+  "pluginArchiveSha256": null,
+  "host": { "profile": "desktop", "dsh": "0.2.2-rc.5 (observed only; target rc.3 unavailable)", "node": "24.21.0", "electron": "44.7.0" },
+  "result": "blocked",
+  "observed": "在 rc.5 Desktop 可执行文件上以 ELECTRON_RUN_AS_NODE=1 执行只读内存探针 probe-sqlite.cjs 返回 {\"node\":\"24.21.0\",\"electron\":\"44.7.0\",\"sqlite\":\"3.53.4\",\"rollback\":true}；此项仅为 rc.5 运行时观测，不代表 rc.3 Desktop 插件进程持久化通过。",
+  "evidence": [],
+  "blocker": "本机 Desktop 为 0.2.2-rc.5 且为用户日常 profile，无隔离 rc.3 Desktop 测试环境"
+}

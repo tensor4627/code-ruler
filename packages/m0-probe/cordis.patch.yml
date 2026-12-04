@@ -1,0 +1,4 @@
+- insert:
+    - id: sdd-m0-host
+      name: dsh-sdd-m0-probe
+      inject: [commands]

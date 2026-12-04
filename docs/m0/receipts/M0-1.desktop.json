@@ -1,0 +1,9 @@
+{
+  "check": "M0-1",
+  "pluginArchiveSha256": null,
+  "host": { "profile": "desktop", "dsh": "0.2.2-rc.5 (observed only; target rc.3 unavailable)", "node": "24.21.0", "electron": "44.7.0" },
+  "result": "blocked",
+  "observed": "本机已安装 DeepSeek Harness Desktop 0.2.2-rc.5（node 24.21.0 / electron 44.7.0），未安装 rc.3 Desktop。",
+  "evidence": [],
+  "blocker": "本机 Desktop 为 0.2.2-rc.5 且为用户日常 profile，无隔离 rc.3 Desktop 测试环境"
+}

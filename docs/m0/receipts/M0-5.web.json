@@ -1,0 +1,9 @@
+{
+  "check": "M0-5",
+  "pluginArchiveSha256": null,
+  "host": { "profile": "web", "dsh": "0.2.2-rc.3", "node": null, "electron": null },
+  "result": "not_run",
+  "observed": "待下一轮计划：验证独立只读 Drift 子会话及默认继承/角色模型覆盖。",
+  "evidence": [],
+  "blocker": null
+}

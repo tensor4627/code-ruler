@@ -1,0 +1,17 @@
+{
+  "name": "dsh-sdd-m0-probe",
+  "version": "0.1.0-rc.1",
+  "private": true,
+  "description": "Development-only DSH bundle for testing command registration and in-memory SQLite",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "./host.mjs",
+  "exports": { ".": "./host.mjs" },
+  "files": ["host.mjs", "probe.mjs", "probe.test.mjs", "cordis.patch.yml", "README.md"],
+  "scripts": {
+    "test": "node --test probe.test.mjs",
+    "probe": "node probe.mjs"
+  },
+  "engines": { "node": ">=24.9.0", "dsh": "0.2.2-rc.3" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

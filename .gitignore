@@ -1,0 +1,8 @@
+handoff/
+.tools/
+.lab/
+node_modules/
+dist/
+*.tgz
+*.sqlite*
+*.zip

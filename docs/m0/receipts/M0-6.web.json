@@ -1,0 +1,9 @@
+{
+  "check": "M0-6",
+  "pluginArchiveSha256": null,
+  "host": { "profile": "web", "dsh": "0.2.2-rc.3", "node": null, "electron": null },
+  "result": "not_run",
+  "observed": "待下一轮计划：评估内置审批页客户端扩展与人工回调，决定是否排入 v0.2。",
+  "evidence": [],
+  "blocker": null
+}

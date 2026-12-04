@@ -1,0 +1,25 @@
+{
+  "check": "M0-1",
+  "pluginArchiveSha256": "eb569a4116433194c23505b72cdf7f694a57884d3e270dd98ec6feb0289b33e5",
+  "host": {
+    "profile": "web",
+    "dsh": "0.2.2-rc.3",
+    "node": "24.23.0 (npx launcher runtime)",
+    "electron": null
+  },
+  "result": "passed",
+  "observed": "自动化 UI 操作（非人工）：1) 安装需 pnpm（已向便携 Node 安装 pnpm 12.26.0）；2) 命令入口无需配置模型，关闭引导弹窗即可在输入框触发 /sdd-m0-probe；3) 首次执行通过 POST /api/commands/execute 返回 {\"probe\":\"sdd-m0\",\"sqlite\":\"memory-roundtrip\",\"status\":\"passed\"}（欢迎页未直接弹窗显示，对话视图可见日志行 sdd-m0-probe · ...）；4) plugin remove 后从 / 补全消失，提交被当作普通 prompt 发往 /api/session/prompt 并因 MISSING_CREDENTIAL 失败；5) 重新 add 后恢复且仅出现一次，再次执行返回 passed；6) Web 目录选择器 POST /api/directoryPicker/pick 在自动化 webview 中返回 status 0，会话停在默认工作区。",
+  "evidence": [
+    ".lab/logs/m0-1-add.log",
+    ".lab/logs/m0-1-list.log",
+    ".lab/logs/m0-1-dump-config.log",
+    ".lab/logs/m0-1-remove.log",
+    ".lab/logs/m0-1-dump-after-remove.log",
+    ".lab/logs/m0-1-readd.log",
+    ".lab/logs/m0-1-dump-readd.log",
+    ".lab/evidence/m0-1/m0-1-initial-probe.png",
+    ".lab/evidence/m0-1/m0-1-after-remove.png",
+    ".lab/evidence/m0-1/m0-1-after-readd.png"
+  ],
+  "blocker": null
+}
