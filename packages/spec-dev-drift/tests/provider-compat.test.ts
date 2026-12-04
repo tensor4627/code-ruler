@@ -336,17 +336,24 @@ test('package.json & cordis.patch.yml declare release DSH range without LLM/prov
   ) as {
     name: string
     version: string
+    exports?: Record<string, string>
     engines: { node?: string; dsh?: string }
     dependencies?: Record<string, string>
-    dsh?: { manifestVersion?: number; bundle?: { patch?: string } }
+    dsh?: {
+      manifestVersion?: number
+      bundle?: { patch?: string }
+      client?: { platform?: string; inject?: string[] }
+    }
   }
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
 
   assert.equal(manifest.name, 'spec-dev-drift')
-  assert.equal(manifest.version, '0.1.0')
+  assert.equal(manifest.version, '0.2.0')
+  assert.equal(manifest.exports?.['./client'], './dist/client/client.js')
   assert.equal(manifest.engines.dsh, '>=0.2.2-rc.3 <1.0.0')
   assert.equal(manifest.dsh?.manifestVersion, 1)
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml')
+  assert.equal(manifest.dsh?.client?.platform, 'web')
   assert.equal(manifest.dependencies, undefined)
 
   for (const forbidden of [

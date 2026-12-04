@@ -1,13 +1,14 @@
 {
   "name": "spec-dev-drift",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Spec / Dev / Drift collaboration, proposal review, and read-only audit plugin for DeepSeek Harness",
+  "description": "CodeRuler: Spec / Dev / Drift governance, native control center, Word-style proposal review, traceable archives, and role token analytics for DeepSeek Harness",
   "license": "UNLICENSED",
   "type": "module",
   "main": "./dist/host/index.js",
   "exports": {
     ".": "./dist/host/index.js",
+    "./client": "./dist/client/client.js",
     "./drift-guard": "./dist/roles/drift-guard.js"
   },
   "files": [
@@ -24,12 +25,18 @@
     "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   },
   "scripts": {
     "test": "node --test \"tests/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "build": "tsc -p tsconfig.build.json && node ../../tools/build-client.mjs",
     "pack": "npm run build && npm pack --pack-destination ../../.lab/artifacts",
     "pack:release": "node ../../tools/pack-release.mjs"
   },

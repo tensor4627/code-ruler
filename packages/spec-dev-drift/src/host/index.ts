@@ -1,7 +1,10 @@
+import { attachUsageListener } from '../analytics/usage.ts'
 import { createBundledSkillProvider } from '../roles/skill-provider.ts'
 import { resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
 import { registerSddCommand } from './commands.ts'
+import { registerAutoDispatch } from './dispatch.ts'
 import { resolveHostService, type DshPluginContext } from './dsh-types.ts'
+import { registerCodeRulerHttpApi } from './http-api.ts'
 import { M0DiagnosticsController } from './m0-diagnostics.ts'
 import { registerSddTools } from './tools.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
@@ -71,7 +74,16 @@ export function apply(ctx: DshPluginContext): void {
     fallbackDisposers.push(registerSddTools(ctx, getStorage))
   }
 
-  // 4. Gate M0 diagnostics command behind explicit environment flag
+  // 4. Register dynamic auto-dispatch prompt + sdd_dispatch tool (level-1 roles + level-2 helpers)
+  fallbackDisposers.push(registerAutoDispatch(ctx, getStorage))
+
+  // 5. Attach real Host session/event token usage listener (idempotent by session_id + event_seq)
+  fallbackDisposers.push(attachUsageListener(ctx, getStorage))
+
+  // 6. Mount authenticated HTTP routes (/code-ruler/state, /code-ruler/analytics, ...)
+  fallbackDisposers.push(registerCodeRulerHttpApi(ctx, getStorage))
+
+  // 7. Gate M0 diagnostics command behind explicit environment flag
   if (process.env.SDD_M0_DIAGNOSTICS === '1') {
     fallbackDisposers.push(
       ctx.commands.register({

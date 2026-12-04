@@ -17,6 +17,7 @@ export interface DshAgentSessionHeader {
   readonly origin?: string
   readonly parentSession?: string
   readonly agentPreset?: string
+  readonly delegationDepth?: number
 }
 
 export interface DshSessionEpochHeader {
@@ -52,6 +53,7 @@ export interface DshAgentLike {
     readonly model?: string
     readonly reasoningEffort?: string
     readonly maxTokens?: number
+    readonly subagentDepth?: number
   }
   readonly model?: {
     current(): Readonly<DshAgentModelSelection> | undefined
@@ -253,8 +255,10 @@ export interface DshSubagentRuntime {
   startActivation(spec: {
     readonly provider: string
     readonly label: string
+    readonly name?: string
     readonly agentPreset?: string
     readonly cwd?: string
+    readonly maxDepth?: number
     readonly delivery: 'parent' | 'caller'
     readonly parent: unknown
     readonly signal: AbortSignal
@@ -268,9 +272,66 @@ export interface DshSubagentRuntime {
   }): Promise<DshSubagentActivation>
 }
 
+export interface DshLlmResolvedModel {
+  readonly provider: string
+  readonly id: string
+  readonly name?: string
+  readonly reasoning?: {
+    readonly efforts?: ReadonlyArray<{ readonly id: string; readonly name?: string }>
+    readonly defaultEffort?: string
+  }
+}
+
 export interface DshLlmRuntime {
   listProviders(): ReadonlyArray<{ readonly id: string; readonly name: string }>
   listModels(provider: string): Promise<ReadonlyArray<{ readonly provider: string; readonly id: string; readonly name: string }>>
+  resolveModel?(provider: string, model: string, signal?: AbortSignal): Promise<DshLlmResolvedModel>
+  resolveCallConfig?(
+    config: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },
+    signal?: AbortSignal,
+  ): Promise<{ readonly provider: string; readonly model: string; readonly reasoningEffort?: string }>
+}
+
+export interface DshSystemPromptAssembleContext {
+  readonly scope?: unknown
+  readonly agent?: DshAgentLike
+}
+
+export interface DshSystemPromptSection {
+  readonly name: string
+  readonly order: number
+  readonly text: string | ((context: DshSystemPromptAssembleContext) => string)
+  readonly interpolate?: boolean
+}
+
+export interface DshSystemPromptService {
+  section(definition: DshSystemPromptSection): () => void
+  context?(definition: DshSystemPromptSection): () => void
+  getSectionOrder?(name: string): number
+}
+
+export interface DshHttpIncomingRequest {
+  readonly method?: string
+  readonly url?: string
+  readonly headers: Record<string, string | string[] | undefined>
+}
+
+export interface DshHttpServerResponse {
+  statusCode: number
+  setHeader(name: string, value: string): void
+  end(chunk?: string | Uint8Array): void
+}
+
+export interface DshWebServerService {
+  register(route: {
+    readonly kind: 'exact' | 'prefix'
+    readonly path: string
+    readonly handler: (req: DshHttpIncomingRequest & AsyncIterable<Buffer>, res: DshHttpServerResponse) => void | Promise<void>
+  }): () => void
+}
+
+export interface DshConnectionService {
+  requestRejection(request: { readonly headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined
 }
 
 export interface DshPluginContext {
@@ -283,10 +344,13 @@ export interface DshPluginContext {
   readonly agentPresets?: DshAgentPresetsRegistry
   readonly subagents?: DshSubagentRuntime
   readonly llm?: DshLlmRuntime
+  readonly systemPrompt?: DshSystemPromptService
+  readonly webServer?: DshWebServerService
+  readonly connection?: DshConnectionService
   readonly inject?: (deps: readonly string[], callback: (ctx: DshPluginContext) => void | (() => void)) => void
   readonly get?: <T = unknown>(serviceName: string) => T | undefined
   readonly effect?: (callback: () => void | (() => void), label?: string) => void | (() => void)
-  readonly on?: (event: string, listener: (payload?: unknown) => void) => () => void
+  readonly on?: (event: string, listener: (...args: unknown[]) => void) => () => void
 }
 
 /**

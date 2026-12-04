@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { UsageAnalyticsService, type UsageRange } from '../analytics/usage.ts'
 import { CaseService, type CaseStatus } from '../cases/service.ts'
 import { loadProjectConfig } from '../config/project-config.ts'
 import { RoleSettingsService, type SettingsScope } from '../config/role-settings.ts'
@@ -46,6 +47,8 @@ function parseProposalRev(spec: string): { readonly proposalId: string; readonly
 
 function formatHelp(): string {
   return [
+    '/sdd mode [on|off|status]',
+    '/sdd stats [all|7d|24h]',
     '/sdd status',
     '/sdd config',
     '/sdd route <bugfix|spec|audit>',
@@ -53,7 +56,9 @@ function formatHelp(): string {
     '/sdd recover',
     '/sdd settings list',
     '/sdd settings set <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>',
+    '/sdd settings set-sub <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>',
     '/sdd settings clear <profile|project> <spec|dev|drift>',
+    '/sdd settings clear-sub <profile|project> <spec|dev|drift>',
     '/sdd review export <proposalId>[@<revision>] [relativeOutPath]',
     '/sdd review <approve|return|reject> <proposalId>@<revision> <digestOr8Hex> [comment...]',
   ].join('\n')
@@ -66,8 +71,8 @@ export function registerSddCommand(
 ): () => void {
   return ctx.commands.register({
     name: 'sdd',
-    description: 'Spec / Dev / Drift 工作流入口（status | config | route | cases | recover | settings | review）。',
-    input: { hint: 'status | config | route | cases | recover | settings | review | help' },
+    description: 'Spec / Dev / Drift 工作流入口（mode | stats | status | config | route | cases | recover | settings | review）。',
+    input: { hint: 'mode | stats | status | config | route | cases | recover | settings | review | help' },
     handler: async (invocation): Promise<DshCommandResult> => {
       const tokens = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
       const sub = tokens[0] ?? 'status'
@@ -114,14 +119,37 @@ export function registerSddCommand(
       const cases = new CaseService(db)
       const settings = new RoleSettingsService(db)
 
+      if (sub === 'mode') {
+        const arg = tokens[1] ?? 'status'
+        if (arg === 'on' || arg === 'off') {
+          const updated = settings.updateRuntimePreferences({ autoDispatchEnabled: arg === 'on' })
+          return { kind: 'success', text: JSON.stringify({ preferences: updated }) }
+        }
+        if (arg === 'status') {
+          return { kind: 'success', text: JSON.stringify({ preferences: settings.getRuntimePreferences() }) }
+        }
+        return { kind: 'error', text: '用法: /sdd mode [on|off|status]' }
+      }
+
+      if (sub === 'stats') {
+        const rangeArg = tokens[1] ?? 'all'
+        if (rangeArg !== 'all' && rangeArg !== '7d' && rangeArg !== '24h') {
+          return { kind: 'error', text: '用法: /sdd stats [all|7d|24h]' }
+        }
+        const summary = new UsageAnalyticsService(db).querySummary({ range: rangeArg as UsageRange })
+        return { kind: 'success', text: JSON.stringify(summary) }
+      }
+
       if (sub === 'status') {
         return {
           kind: 'success',
           text: JSON.stringify({
             projectRoot: binding.projectRoot,
+            preferences: settings.getRuntimePreferences(),
             proposals: proposals.listProposals(binding),
             cases: cases.findCases({ projectRoot: binding.projectRoot }),
             settings: settings.listSettings(binding.projectRoot),
+            subagentSettings: settings.listSubagentSettings(binding.projectRoot),
           }),
         }
       }
@@ -171,7 +199,11 @@ export function registerSddCommand(
         if (action === 'list') {
           return {
             kind: 'success',
-            text: JSON.stringify({ settings: settings.listSettings(binding.projectRoot) }),
+            text: JSON.stringify({
+              preferences: settings.getRuntimePreferences(),
+              settings: settings.listSettings(binding.projectRoot),
+              subagentSettings: settings.listSubagentSettings(binding.projectRoot),
+            }),
           }
         }
 
@@ -180,24 +212,30 @@ export function registerSddCommand(
         if (!scope || !VALID_SCOPES.has(scope) || !role || !VALID_ROLES.has(role)) {
           return {
             kind: 'error',
-            text: '用法: /sdd settings <list | set <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]> | clear <profile|project> <spec|dev|drift>>',
+            text: '用法: /sdd settings <list | set|set-sub <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]> | clear|clear-sub <profile|project> <spec|dev|drift>>',
           }
         }
 
-        if (action === 'clear') {
+        if (action === 'clear' || action === 'clear-sub') {
+          const isSub = action === 'clear-sub'
           const cleared =
             scope === 'profile'
-              ? settings.clearProfileOverride(role)
-              : settings.clearProjectOverride(binding.projectRoot, role)
-          return { kind: 'success', text: JSON.stringify({ cleared, scope, role }) }
+              ? isSub
+                ? settings.clearProfileSubagentOverride(role)
+                : settings.clearProfileOverride(role)
+              : isSub
+                ? settings.clearProjectSubagentOverride(binding.projectRoot, role)
+                : settings.clearProjectOverride(binding.projectRoot, role)
+          return { kind: 'success', text: JSON.stringify({ cleared, scope, role, tier: isSub ? 'subagent' : 'primary' }) }
         }
 
-        if (action === 'set') {
+        if (action === 'set' || action === 'set-sub') {
+          const isSub = action === 'set-sub'
           const modeOrProvider = tokens[4]
           if (!modeOrProvider) {
             return {
               kind: 'error',
-              text: '用法: /sdd settings set <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>',
+              text: `用法: /sdd settings ${action} <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>`,
             }
           }
           const override =
@@ -220,14 +258,18 @@ export function registerSddCommand(
           }
           const saved =
             scope === 'profile'
-              ? settings.setProfileOverride(role, override)
-              : settings.setProjectOverride(binding.projectRoot, role, override)
+              ? isSub
+                ? settings.setProfileSubagentOverride(role, override)
+                : settings.setProfileOverride(role, override)
+              : isSub
+                ? settings.setProjectSubagentOverride(binding.projectRoot, role, override)
+                : settings.setProjectOverride(binding.projectRoot, role, override)
           return { kind: 'success', text: JSON.stringify({ saved }) }
         }
 
         return {
           kind: 'error',
-          text: '用法: /sdd settings <list|set|clear> ...',
+          text: '用法: /sdd settings <list|set|set-sub|clear|clear-sub> ...',
         }
       }
 

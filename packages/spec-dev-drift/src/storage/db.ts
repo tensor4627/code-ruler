@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 
-export const CURRENT_SCHEMA_VERSION = 2
+export const CURRENT_SCHEMA_VERSION = 3
 
 export type RevisionState =
   | 'draft'
@@ -68,6 +68,105 @@ const V2_INDEXES_AND_SETTINGS_DDL = `
     ON apply_operations(status, created_at);
 `
 
+const V3_CONTROL_AND_ANALYTICS_DDL = `
+  CREATE TABLE IF NOT EXISTS role_subagent_settings (
+    scope TEXT NOT NULL CHECK (scope IN ('profile', 'project')),
+    scope_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('spec', 'dev', 'drift')),
+    mode TEXT NOT NULL CHECK (mode IN ('inherit', 'explicit')),
+    provider TEXT,
+    model TEXT,
+    reasoning_effort TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, scope_id, role)
+  );
+
+  CREATE TABLE IF NOT EXISTS runtime_preferences (
+    scope_id TEXT PRIMARY KEY,
+    auto_dispatch_enabled INTEGER NOT NULL DEFAULT 0 CHECK (auto_dispatch_enabled IN (0, 1)),
+    max_parallel_dev INTEGER NOT NULL DEFAULT 2 CHECK (max_parallel_dev BETWEEN 1 AND 4),
+    allow_role_subagents INTEGER NOT NULL DEFAULT 1 CHECK (allow_role_subagents IN (0, 1)),
+    audit_on_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS dispatch_lineage (
+    session_id TEXT PRIMARY KEY,
+    root_session_id TEXT NOT NULL,
+    parent_session_id TEXT,
+    project_id TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('lead', 'spec', 'dev', 'drift')),
+    tier TEXT NOT NULL CHECK (tier IN ('primary', 'helper')),
+    provider TEXT,
+    model TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_dispatch_lineage_root
+    ON dispatch_lineage(root_session_id);
+
+  CREATE TABLE IF NOT EXISTS token_usage_events (
+    session_id TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    root_session_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('lead', 'spec', 'dev', 'drift')),
+    tier TEXT NOT NULL CHECK (tier IN ('primary', 'helper')),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0),
+    total_tokens INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, event_seq)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_usage_created
+    ON token_usage_events(created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_usage_project
+    ON token_usage_events(project_id, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_usage_root_session
+    ON token_usage_events(root_session_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS review_annotations (
+    annotation_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    worktree_id TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    hunk_index INTEGER,
+    line_side TEXT CHECK (line_side IS NULL OR line_side IN ('old', 'new', 'context')),
+    line_number INTEGER,
+    quote TEXT,
+    comment TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'submitted', 'resolved')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_review_annotations_lookup
+    ON review_annotations(project_id, worktree_id, proposal_id, revision, status);
+
+  CREATE TABLE IF NOT EXISTS archive_documents (
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    category TEXT NOT NULL CHECK (category IN ('software_spec', 'dev_spec', 'precedent_doc', 'governance_doc')),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, path)
+  );
+`
+
 export class StateDatabase {
   readonly dbPath: string
   readonly db: DatabaseSync
@@ -126,6 +225,13 @@ export class StateDatabase {
     if (existedBefore && existingVersion === 1) {
       this.backup(`pre-migrate-v1-${Date.now()}`)
       this.migrateV1ToV2()
+      this.migrateV2ToV3()
+      return
+    }
+
+    if (existedBefore && existingVersion === 2) {
+      this.backup(`pre-migrate-v2-${Date.now()}`)
+      this.migrateV2ToV3()
       return
     }
 
@@ -307,6 +413,7 @@ export class StateDatabase {
         );
 
         ${V2_INDEXES_AND_SETTINGS_DDL}
+        ${V3_CONTROL_AND_ANALYTICS_DDL}
       `)
 
       this.db
@@ -567,11 +674,20 @@ export class StateDatabase {
 
         this.db
           .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schemaVersion', ?)")
-          .run(String(CURRENT_SCHEMA_VERSION))
+          .run('2')
       })
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON;')
     }
+  }
+
+  private migrateV2ToV3(): void {
+    this.inTransaction(() => {
+      this.db.exec(V3_CONTROL_AND_ANALYTICS_DDL)
+      this.db
+        .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schemaVersion', ?)")
+        .run(String(CURRENT_SCHEMA_VERSION))
+    })
   }
 
   inTransaction<T>(fn: () => T): T {

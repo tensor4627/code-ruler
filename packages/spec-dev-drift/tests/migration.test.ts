@@ -175,6 +175,16 @@ test('schema v1 -> v2 migration creates pre-migration VACUUM backup, preserves a
     const backups = readdirSync(dataDir).filter((f) => f.startsWith('state.sqlite.bak-pre-migrate-v1-'))
     assert.equal(backups.length, 1)
 
+    const v3Tables = migrated.db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
+          'role_subagent_settings', 'runtime_preferences', 'dispatch_lineage',
+          'token_usage_events', 'review_annotations', 'archive_documents'
+        ) ORDER BY name ASC`,
+      )
+      .all() as Array<{ name: string }>
+    assert.equal(v3Tables.length, 6)
+
     const proposals = new ProposalService(migrated)
     const cases = new CaseService(migrated)
 
@@ -226,6 +236,118 @@ test('schema v1 -> v2 migration creates pre-migration VACUUM backup, preserves a
       validUntil: '2035-01-01T00:00:00Z',
       maxUses: 2,
     })
+  } finally {
+    migrated.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('schema v2 -> v3 migration creates v2 backup, adds control-plane/analytics/review/archive tables, and keeps existing rows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdd-mig-v2-'))
+  const dataDir = join(root, 'data')
+  const wt = join(root, 'proj')
+  mkdirSync(dataDir, { recursive: true })
+  mkdirSync(wt, { recursive: true })
+  writeFileSync(join(wt, 'spec.md'), 'v2 before\n', 'utf8')
+
+  const dbPath = join(dataDir, 'state.sqlite')
+  const rawV2 = new DatabaseSync(dbPath)
+  try {
+    rawV2.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE projects (
+        project_id TEXT NOT NULL, project_root TEXT NOT NULL,
+        worktree_id TEXT NOT NULL, worktree_root TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, worktree_id)
+      );
+      CREATE TABLE proposals (
+        proposal_id TEXT NOT NULL, project_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
+        title TEXT NOT NULL, current_revision INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, worktree_id, proposal_id)
+      );
+      CREATE TABLE revisions (
+        revision_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        worktree_id TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL,
+        rationale TEXT NOT NULL, evidence_version TEXT NOT NULL,
+        review_digest TEXT NOT NULL, short_code TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE revision_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, revision_id TEXT NOT NULL, path TEXT NOT NULL,
+        op TEXT NOT NULL, before_exists INTEGER NOT NULL, after_exists INTEGER NOT NULL,
+        before_sha TEXT, after_sha TEXT, before_blob BLOB, after_blob BLOB, diff_patch TEXT NOT NULL
+      );
+      CREATE TABLE decisions (
+        decision_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL, revision_id TEXT NOT NULL UNIQUE,
+        revision INTEGER NOT NULL, project_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
+        review_digest TEXT NOT NULL, decision TEXT NOT NULL, comment TEXT NOT NULL,
+        source_json TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, decided_at TEXT NOT NULL
+      );
+      CREATE TABLE apply_operations (
+        apply_op_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL UNIQUE, proposal_id TEXT NOT NULL,
+        revision_id TEXT NOT NULL, project_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
+        worktree_root TEXT NOT NULL, status TEXT NOT NULL, error_message TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE apply_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, apply_op_id TEXT NOT NULL, path TEXT NOT NULL,
+        op TEXT NOT NULL, before_sha TEXT, after_sha TEXT, after_blob BLOB,
+        status TEXT NOT NULL, detail TEXT, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE handoffs (
+        handoff_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
+        from_role TEXT NOT NULL, to_role TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE cases (
+        case_id TEXT NOT NULL, project_id TEXT NOT NULL, worktree_id TEXT NOT NULL,
+        source_key TEXT NOT NULL, source_json TEXT NOT NULL, intent TEXT NOT NULL,
+        diff_ref TEXT NOT NULL, anchors_json TEXT NOT NULL, scope_json TEXT NOT NULL,
+        status TEXT NOT NULL, graduated_proposal_id TEXT, graduated_revision_id TEXT,
+        graduated_revision INTEGER, graduated_digest TEXT, graduated_decision_id TEXT,
+        graduated_clause_ref TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, case_id)
+      );
+      CREATE TABLE case_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, case_id TEXT NOT NULL,
+        event_type TEXT NOT NULL, detail_json TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE precedents (
+        precedent_id TEXT NOT NULL, project_id TEXT NOT NULL, case_ids_json TEXT NOT NULL,
+        ruling_text TEXT NOT NULL, decision_source_json TEXT NOT NULL,
+        target_object TEXT NOT NULL, allowed_operation TEXT NOT NULL,
+        valid_from TEXT NOT NULL, valid_until TEXT NOT NULL, max_uses INTEGER NOT NULL,
+        used_count INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0,
+        revision_id TEXT, review_digest TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, precedent_id)
+      );
+      CREATE TABLE role_model_settings (
+        scope TEXT NOT NULL, scope_id TEXT NOT NULL, role TEXT NOT NULL,
+        mode TEXT NOT NULL, provider TEXT, model TEXT, reasoning_effort TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope, scope_id, role)
+      );
+      INSERT INTO meta (key, value) VALUES ('schemaVersion', '2');
+      INSERT INTO role_model_settings (scope, scope_id, role, mode, provider, model, reasoning_effort, updated_at)
+      VALUES ('profile', 'default', 'spec', 'explicit', 'openai-codex', 'gpt-5', 'high', '2026-01-01T00:00:00.000Z');
+    `)
+  } finally {
+    rawV2.close()
+  }
+
+  const migrated = new StateDatabase(dataDir)
+  try {
+    const version = (migrated.db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get() as { value: string }).value
+    assert.equal(version, String(CURRENT_SCHEMA_VERSION))
+    const backups = readdirSync(dataDir).filter((f) => f.startsWith('state.sqlite.bak-pre-migrate-v2-'))
+    assert.equal(backups.length, 1)
+
+    const preserved = migrated.db
+      .prepare(`SELECT provider, model, reasoning_effort FROM role_model_settings WHERE role = 'spec'`)
+      .get() as { provider: string; model: string; reasoning_effort: string }
+    assert.equal(preserved.provider, 'openai-codex')
+    assert.equal(preserved.model, 'gpt-5')
+    assert.equal(preserved.reasoning_effort, 'high')
   } finally {
     migrated.close()
     rmSync(root, { recursive: true, force: true })
