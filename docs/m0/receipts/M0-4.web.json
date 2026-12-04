@@ -1,9 +1,18 @@
 {
   "check": "M0-4",
-  "pluginArchiveSha256": null,
-  "host": { "profile": "web", "dsh": "0.2.2-rc.3", "node": null, "electron": null },
-  "result": "not_run",
-  "observed": "待下一轮计划：验证宿主可信人工确认来源及对模型伪造命令的拦截。",
-  "evidence": [],
+  "pluginArchiveSha256": "a53c4ec4f9407a27718d508826eabecadb831f77fb3de6e71625fe048546d6de",
+  "host": {
+    "profile": "web",
+    "dsh": "0.2.2-rc.3",
+    "node": "24.23.0 (npx launcher runtime)",
+    "electron": null
+  },
+  "result": "passed",
+  "observed": "自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 实测 TrustedApprovalAdapter 经 ctx.userQuestions.ask(approval intent) 的人工来源验证（无需模型或 API Key）：1) 轮次 A：/sdd-m0-store auth-demo 使 /api/commands/execute 挂起并弹出确认卡，选择“取消”并提交后返回 cancelled_by_user，status 保持 pending_review 且磁盘 docs/spec.md 与 docs/guide.md 保持基线；2) 轮次 B：再次执行 auth-demo 并在确认卡选择“确认批准并采纳”并提交后，写盘达到 applied（filesWrittenCount=2），decision 绑定 commandId（cmd-b8a15250-3）、sessionId 与完整 reviewDigest（f2c17f3b...）及 source.kind=dsh-user-questions-approval；3) 轮次 C：/sdd-m0-store auth-demo-stale 对已应用修订返回 rejected=true（already_decided）且未弹出确认卡。离线单测 tests/trusted-approval.test.ts 另已覆盖 subagent 拒绝、NO_PROVIDER 与 ASK_CANCELLED。",
+  "evidence": [
+    ".lab/logs/m0-45-add.log",
+    ".lab/logs/m0-45-dump-config.log",
+    ".lab/evidence/m0-45/m0-4-auth-demo.png"
+  ],
   "blocker": null
 }

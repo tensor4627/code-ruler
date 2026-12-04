@@ -1,9 +1,17 @@
 {
   "check": "M0-5",
-  "pluginArchiveSha256": null,
-  "host": { "profile": "web", "dsh": "0.2.2-rc.3", "node": null, "electron": null },
-  "result": "not_run",
-  "observed": "待下一轮计划：验证独立只读 Drift 子会话及默认继承/角色模型覆盖。",
-  "evidence": [],
-  "blocker": null
+  "pluginArchiveSha256": "9d7f6ef84aa32b97cfa30ea83c48443a40e89f67b88e728027f486c9ec8bab45",
+  "host": {
+    "profile": "web",
+    "dsh": "0.2.2-rc.3",
+    "node": "24.23.0 (npx launcher runtime)",
+    "electron": null
+  },
+  "result": "blocked",
+  "observed": "自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 实测 /sdd-m0-store drift-audit-probe 通过：1) sdd-drift-readonly preset 挂载无报错（compositionCount=1，broken 未出现）；2) ctx.skills 发现三份随包角色技能（sdd-dev、sdd-drift、sdd-spec），/ 补全均唯一出现；3) 宿主工具仅注册 6 个非授权工具，不含 decide/apply（forbiddenDecisionToolExposed=false）；4) 对 write/edit/apply_patch/bash/pwsh/subagent/sdd_propose 的负向调用探测全部返回 blocked=true（DRIFT_READONLY_DENIED）；5) 离线 tests/roles-and-model.test.ts 覆盖 4 层模型路由策略、会话白名单校验、切换模型清除继承档位及只读 guard。",
+  "evidence": [
+    ".lab/logs/m0-45-dump-config.log",
+    ".lab/evidence/m0-45/m0-5-drift-probe-and-crash.png"
+  ],
+  "blocker": "无测试模型 API 凭据，真实子会话首次模型请求与路由/推理档验收待配凭据后补测"
 }

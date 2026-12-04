@@ -1,9 +1,17 @@
 {
   "check": "M0-6",
-  "pluginArchiveSha256": null,
-  "host": { "profile": "web", "dsh": "0.2.2-rc.3", "node": null, "electron": null },
-  "result": "not_run",
-  "observed": "待下一轮计划：评估内置审批页客户端扩展与人工回调，决定是否排入 v0.2。",
-  "evidence": [],
+  "pluginArchiveSha256": "9d7f6ef84aa32b97cfa30ea83c48443a40e89f67b88e728027f486c9ec8bab45",
+  "host": {
+    "profile": "web",
+    "dsh": "0.2.2-rc.3",
+    "node": "24.23.0 (npx launcher runtime)",
+    "electron": null
+  },
+  "result": "passed",
+  "observed": "已完成 rc.3 Web UI 试接与架构取舍：rc.3 原生 @deepseek-ai/dsh-client-ui-user-questions 已直接支持 approval intent 阻塞确认卡，且无需单独打包浏览器 React companion bundle；配合基于同一 ReviewView 导出的自包含离线 HTML（src/review/html-renderer.ts，/sdd review export）与 /sdd review approve|return|reject 命令可完整走通审阅与可信确认。按第 2 稿计划，v0.1 采用“离线 HTML + 原生确认卡”作为基线交付，内置 React 审阅详情页排入 v0.2。",
+  "evidence": [
+    ".lab/evidence/m0-45/m0-4-auth-demo.png",
+    "docs/plan-review.md"
+  ],
   "blocker": null
 }
