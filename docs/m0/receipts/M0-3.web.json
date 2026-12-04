@@ -1,0 +1,18 @@
+{
+  "check": "M0-3",
+  "pluginArchiveSha256": "757a0884bcf6dc842d28a4701a4ba12bbe6bdd551f924ddff0d0af0831f2cd22",
+  "host": {
+    "profile": "web",
+    "dsh": "0.2.2-rc.3",
+    "node": "24.23.0 (npx launcher runtime)",
+    "electron": null
+  },
+  "result": "passed",
+  "observed": "自动化 UI 操作（非人工）：在真实 rc.3 Web 宿主进程内实测两次 SIGKILL 进程中断与重启恢复（仅报告进程重启恢复，不声称掉电耐久）：1) /sdd-m0-store crash-after-decision 在提交 apply_operations/applying 后以 SIGKILL 终止宿主（磁盘两文件保持基线），重启后执行 /sdd-m0-store recover 返回 recoveredCount=1、verifiedDoneCount=2、filesWrittenCount=2，两文件均达到目标内容；2) /sdd-m0-store crash-after-file 在写入第一文件后 SIGKILL 终止宿主（磁盘第一文件为目标值、第二文件仍为基线），重启后执行 recover 返回 verifiedDoneCount=2、filesWrittenCount=1（已写文件只核对一次，未重复写入），两文件均达到目标内容；第三种内容冲突保留已在离线测试 tests/concurrency-and-crash.test.ts 中通过。",
+  "evidence": [
+    ".lab/evidence/m0-2-3/m0-3-crash-after-decision.png",
+    ".lab/evidence/m0-2-3/m0-3-crash-after-file.png",
+    ".lab/evidence/m0-2-3/m0-3-recover-after-file.png"
+  ],
+  "blocker": null
+}

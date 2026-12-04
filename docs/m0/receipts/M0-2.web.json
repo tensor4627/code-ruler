@@ -1,0 +1,19 @@
+{
+  "check": "M0-2",
+  "pluginArchiveSha256": "757a0884bcf6dc842d28a4701a4ba12bbe6bdd551f924ddff0d0af0831f2cd22",
+  "host": {
+    "profile": "web",
+    "dsh": "0.2.2-rc.3",
+    "node": "24.23.0 (npx launcher runtime)",
+    "electron": null
+  },
+  "result": "passed",
+  "observed": "自动化 UI 操作（非人工）+ 跨进程实测：1) 在隔离 DSH_HOME (.lab/web-home-2) 以 SDD_M0_DIAGNOSTICS=1 安装 spec-dev-drift@0.1.0-dev.0，/sdd-m0-store selftest 在真实宿主进程中打开文件型 SQLite（.lab/web-home-2/plugin-data/spec-dev-drift/v1/state.sqlite，journal_mode=wal，schemaVersion=1），完成提案创建、批准、同 opId 幂等重放（idempotentReplay=true）、同修订冲突拒绝（conflictRejected=true）、文件写入及关闭重开读回（reopenedState=applied）；2) 宿主运行持有数据库期间，另起 node tools/m0/contend.mjs 对同库新提案并发提交 approve 与 reject，winnerCount=1 且另一方返回 already_decided，随后宿主内 /sdd-m0-store status 读到 contendDecisionsCount=1。",
+  "evidence": [
+    ".lab/logs/m0-2-add.log",
+    ".lab/logs/m0-2-dump-config.log",
+    ".lab/logs/m0-2-contend.log",
+    ".lab/evidence/m0-2-3/m0-2-selftest-status.png"
+  ],
+  "blocker": null
+}
