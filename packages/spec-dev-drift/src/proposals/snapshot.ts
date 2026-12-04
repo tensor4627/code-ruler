@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, normalize, relative, resolve } from 'node:path'
 import { sha256Hex } from '../core/digest.ts'
 
 export type UnsupportedReason =
@@ -36,14 +36,18 @@ export type SnapshotResult =
     }
 
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
+const CONTROL_CHAR_RE = /[\x00-\x1f]/
+const TRAILING_DOT_OR_SPACE_RE = /[. ]$/
+const WINDOWS_RESERVED_SEGMENT_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
 
 export function validateUtf8TextBytes(bytes: Uint8Array):
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly reason: 'binary_file' | 'invalid_utf8'; readonly detail: string } {
-  for (let i = 0; i < bytes.length; i += 1) {
-    if (bytes[i] === 0) {
-      return { ok: false, reason: 'binary_file', detail: 'File contains NUL byte (binary content).' }
-    }
+  const buf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (buf.indexOf(0) !== -1) {
+    return { ok: false, reason: 'binary_file', detail: 'File contains NUL byte (binary content).' }
   }
   try {
     const text = utf8FatalDecoder.decode(bytes)
@@ -59,11 +63,14 @@ export function normalizeWorktreeRelativePath(rawPath: string):
   if (!rawPath || typeof rawPath !== 'string') {
     return { ok: false, reason: 'invalid_path', detail: 'Path must be a non-empty string.' }
   }
-  if (rawPath.includes('\0')) {
-    return { ok: false, reason: 'invalid_path', detail: 'Path contains NUL byte.' }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    return { ok: false, reason: 'invalid_path', detail: 'Path contains control or NUL characters.' }
   }
   if (isAbsolute(rawPath) || /^[a-zA-Z]:/.test(rawPath) || rawPath.startsWith('/') || rawPath.startsWith('\\')) {
     return { ok: false, reason: 'absolute_path', detail: `Absolute path is not allowed: ${rawPath}` }
+  }
+  if (rawPath.includes(':')) {
+    return { ok: false, reason: 'invalid_path', detail: `Path contains forbidden colon character: ${rawPath}` }
   }
   const slashNormalized = rawPath.replaceAll('\\', '/')
   const parts = slashNormalized.split('/').filter((p) => p.length > 0 && p !== '.')
@@ -74,11 +81,21 @@ export function normalizeWorktreeRelativePath(rawPath: string):
     if (part === '..') {
       return { ok: false, reason: 'path_escapes_worktree', detail: `Path escapes worktree: ${rawPath}` }
     }
+    if (TRAILING_DOT_OR_SPACE_RE.test(part)) {
+      return { ok: false, reason: 'invalid_path', detail: `Path segment ends with trailing dot or space: ${part}` }
+    }
+    if (WINDOWS_RESERVED_SEGMENT_RE.test(part)) {
+      return { ok: false, reason: 'invalid_path', detail: `Path contains Windows reserved device name: ${part}` }
+    }
   }
   return { ok: true, relPath: parts.join('/') }
 }
 
-export function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string):
+export function resolveSafeWorktreePath(
+  worktreeRoot: string,
+  rawPath: string,
+  preResolvedWorktree?: string,
+):
   | { readonly ok: true; readonly relPath: string; readonly absPath: string; readonly realWorktree: string }
   | { readonly ok: false; readonly reason: UnsupportedReason; readonly detail: string; readonly relPath: string } {
   const norm = normalizeWorktreeRelativePath(rawPath)
@@ -86,7 +103,26 @@ export function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string):
     return { ok: false, reason: norm.reason, detail: norm.detail, relPath: rawPath }
   }
 
-  const realWorktree = realpathSync(worktreeRoot)
+  let realWorktree: string
+  if (preResolvedWorktree !== undefined) {
+    realWorktree = preResolvedWorktree
+  } else {
+    try {
+      realWorktree = realpathSync(worktreeRoot)
+    } catch (err: unknown) {
+      const code = (err as { code?: string }).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          ok: false,
+          reason: 'invalid_path',
+          detail: `Worktree root is missing or not accessible: ${worktreeRoot}`,
+          relPath: norm.relPath,
+        }
+      }
+      throw err
+    }
+  }
+
   const absPath = resolve(realWorktree, norm.relPath)
   const relCheck = relative(realWorktree, absPath)
   if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) {
@@ -98,11 +134,11 @@ export function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string):
     }
   }
 
-  // Check every segment from worktreeRoot down to target for symlinks.
+  // Walk every segment from worktreeRoot down to target for symlinks and non-directory intermediates.
   const segments = norm.relPath.split('/')
   let cur = realWorktree
-  for (const seg of segments) {
-    cur = resolve(cur, seg)
+  for (let i = 0; i < segments.length; i += 1) {
+    cur = resolve(cur, segments[i])
     let st
     try {
       st = lstatSync(cur)
@@ -111,6 +147,14 @@ export function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string):
       if (code === 'ENOENT') {
         break
       }
+      if (code === 'ENOTDIR') {
+        return {
+          ok: false,
+          reason: 'not_regular_file',
+          detail: `Intermediate path segment is not a directory: ${norm.relPath}`,
+          relPath: norm.relPath,
+        }
+      }
       throw err
     }
     if (st.isSymbolicLink()) {
@@ -118,6 +162,14 @@ export function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string):
         ok: false,
         reason: 'symlink',
         detail: `Symbolic link is not supported: ${norm.relPath}`,
+        relPath: norm.relPath,
+      }
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      return {
+        ok: false,
+        reason: 'not_regular_file',
+        detail: `Intermediate path segment is not a directory: ${norm.relPath}`,
         relPath: norm.relPath,
       }
     }
@@ -147,8 +199,12 @@ export function resolveSafeWorktreePath(worktreeRoot: string, rawPath: string):
   return { ok: true, relPath: norm.relPath, absPath: normalize(absPath), realWorktree }
 }
 
-export function captureWorktreeSnapshot(worktreeRoot: string, rawPath: string): SnapshotResult {
-  const resolved = resolveSafeWorktreePath(worktreeRoot, rawPath)
+export function captureWorktreeSnapshot(
+  worktreeRoot: string,
+  rawPath: string,
+  preResolvedWorktree?: string,
+): SnapshotResult {
+  const resolved = resolveSafeWorktreePath(worktreeRoot, rawPath, preResolvedWorktree)
   if (!resolved.ok) {
     return {
       status: 'unsupported',
@@ -171,6 +227,14 @@ export function captureWorktreeSnapshot(worktreeRoot: string, rawPath: string): 
         bytes: null,
         text: null,
         sha256: null,
+      }
+    }
+    if (code === 'ENOTDIR') {
+      return {
+        status: 'unsupported',
+        path: resolved.relPath,
+        reason: 'not_regular_file',
+        detail: `Parent segment is not a directory: ${resolved.relPath}`,
       }
     }
     throw err
@@ -212,9 +276,4 @@ export function captureWorktreeSnapshot(worktreeRoot: string, rawPath: string): 
     text: textCheck.text,
     sha256: sha256Hex(bytes),
   }
-}
-
-export function isSameRootPrefix(worktreeRoot: string, candidatePath: string): boolean {
-  const rel = relative(worktreeRoot, candidatePath)
-  return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel))
 }

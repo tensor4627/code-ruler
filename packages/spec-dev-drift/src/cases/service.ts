@@ -1,4 +1,4 @@
-import { computePathId } from '../core/digest.ts'
+import { computePathId, resolveBindingIds } from '../core/digest.ts'
 import type { StateDatabase } from '../storage/db.ts'
 
 export type CaseStatus = 'OBSERVING' | 'EXEMPT' | 'GRADUATED'
@@ -90,31 +90,30 @@ export class CaseService {
   }
 
   recordCase(input: RecordCaseInput): { readonly deduplicated: boolean; readonly caseRecord: CaseRecord } {
-    const projectId = computePathId(input.projectRoot)
-    const worktreeId = computePathId(input.worktreeRoot)
+    const { projectId, worktreeId } = resolveBindingIds(input)
     const sourceKey = `${input.source.sourceEvent}::${input.source.changeId}`
     const now = new Date().toISOString()
 
     return this.storage.inTransaction(() => {
-      const existing = this.storage.db
-        .prepare('SELECT case_id FROM cases WHERE project_id = ? AND source_key = ?')
+      const existing = this.storage
+        .stmt('SELECT case_id FROM cases WHERE project_id = ? AND source_key = ?')
         .get(projectId, sourceKey) as { case_id: string } | undefined
 
       if (existing) {
-        this.storage.db
-          .prepare(
-            `INSERT INTO case_events (case_id, event_type, detail_json, created_at)
-             VALUES (?, 'DUPLICATE_IMPORT_IGNORED', ?, ?)`,
+        this.storage
+          .stmt(
+            `INSERT INTO case_events (project_id, case_id, event_type, detail_json, created_at)
+             VALUES (?, ?, 'DUPLICATE_IMPORT_IGNORED', ?, ?)`,
           )
-          .run(existing.case_id, JSON.stringify({ sourceKey, incomingCaseId: input.caseId }), now)
+          .run(projectId, existing.case_id, JSON.stringify({ sourceKey, incomingCaseId: input.caseId }), now)
         return {
           deduplicated: true,
           caseRecord: this.getCaseById(projectId, existing.case_id)!,
         }
       }
 
-      this.storage.db
-        .prepare(
+      this.storage
+        .stmt(
           `INSERT INTO cases (
             case_id, project_id, worktree_id, source_key, source_json, intent, diff_ref,
             anchors_json, scope_json, status, created_at, updated_at
@@ -134,12 +133,12 @@ export class CaseService {
           now,
         )
 
-      this.storage.db
-        .prepare(
-          `INSERT INTO case_events (case_id, event_type, detail_json, created_at)
-           VALUES (?, 'OBSERVING', ?, ?)`,
+      this.storage
+        .stmt(
+          `INSERT INTO case_events (project_id, case_id, event_type, detail_json, created_at)
+           VALUES (?, ?, 'OBSERVING', ?, ?)`,
         )
-        .run(input.caseId, JSON.stringify({ sourceKey }), now)
+        .run(projectId, input.caseId, JSON.stringify({ sourceKey }), now)
 
       return {
         deduplicated: false,
@@ -154,25 +153,25 @@ export class CaseService {
     readonly clauseRef?: string
   }): CaseRecord[] {
     const projectId = computePathId(query.projectRoot)
-    const rows = this.storage.db
-      .prepare('SELECT * FROM cases WHERE project_id = ? ORDER BY created_at ASC')
-      .all(projectId) as Array<Record<string, unknown>>
+    const rows = query.status
+      ? (this.storage
+          .stmt('SELECT * FROM cases WHERE project_id = ? AND status = ? ORDER BY created_at ASC')
+          .all(projectId, query.status) as Array<Record<string, unknown>>)
+      : (this.storage
+          .stmt('SELECT * FROM cases WHERE project_id = ? ORDER BY created_at ASC')
+          .all(projectId) as Array<Record<string, unknown>>)
 
-    return rows
-      .map(mapCaseRow)
-      .filter((c) => {
-        if (query.status && c.status !== query.status) return false
-        if (query.clauseRef && c.graduatedClauseRef !== query.clauseRef && c.anchors.clause !== query.clauseRef) {
-          return false
-        }
-        return true
-      })
+    const mapped = rows.map(mapCaseRow)
+    if (!query.clauseRef) {
+      return mapped
+    }
+    return mapped.filter((c) => c.graduatedClauseRef === query.clauseRef || c.anchors.clause === query.clauseRef)
   }
 
   findCasesByGraduatedClause(projectRoot: string, clauseRef: string): CaseRecord[] {
     const projectId = computePathId(projectRoot)
-    const rows = this.storage.db
-      .prepare(
+    const rows = this.storage
+      .stmt(
         `SELECT * FROM cases
          WHERE project_id = ? AND status = 'GRADUATED' AND graduated_clause_ref = ?
          ORDER BY created_at ASC`,
@@ -182,12 +181,37 @@ export class CaseService {
   }
 
   registerPrecedent(input: RegisterPrecedentInput): PrecedentRecord {
+    const fromMs = Date.parse(input.validFrom)
+    const untilMs = Date.parse(input.validUntil)
+    if (Number.isNaN(fromMs) || Number.isNaN(untilMs) || fromMs > untilMs) {
+      throw new RangeError(`Invalid precedent validity window: validFrom=${input.validFrom}, validUntil=${input.validUntil}`)
+    }
+    if (!Number.isInteger(input.maxUses) || input.maxUses <= 0) {
+      throw new RangeError(`maxUses must be a positive integer (received ${input.maxUses}).`)
+    }
+    const usedCount = input.usedCount ?? 0
+    if (!Number.isInteger(usedCount) || usedCount < 0 || usedCount > input.maxUses) {
+      throw new RangeError(`usedCount (${usedCount}) must be an integer between 0 and maxUses (${input.maxUses}).`)
+    }
+
     const projectId = computePathId(input.projectRoot)
     const now = new Date().toISOString()
 
     this.storage.inTransaction(() => {
-      this.storage.db
-        .prepare(
+      for (const caseId of input.caseIds) {
+        const existingCase = this.storage
+          .stmt('SELECT status FROM cases WHERE project_id = ? AND case_id = ?')
+          .get(projectId, caseId) as { status: CaseStatus } | undefined
+        if (!existingCase) {
+          throw new Error(`Case ${caseId} not found in project when registering precedent ${input.precedentId}.`)
+        }
+        if (existingCase.status === 'GRADUATED') {
+          throw new Error(`Case ${caseId} is already GRADUATED and cannot be attached to precedent ${input.precedentId}.`)
+        }
+      }
+
+      this.storage
+        .stmt(
           `INSERT INTO precedents (
             precedent_id, project_id, case_ids_json, ruling_text, decision_source_json,
             target_object, allowed_operation, valid_from, valid_until, max_uses,
@@ -205,7 +229,7 @@ export class CaseService {
           input.validFrom,
           input.validUntil,
           input.maxUses,
-          input.usedCount ?? 0,
+          usedCount,
           input.revoked ? 1 : 0,
           input.revisionId ?? null,
           input.reviewDigest ?? null,
@@ -214,15 +238,15 @@ export class CaseService {
         )
 
       for (const caseId of input.caseIds) {
-        this.storage.db
-          .prepare(`UPDATE cases SET status = 'EXEMPT', updated_at = ? WHERE project_id = ? AND case_id = ?`)
+        this.storage
+          .stmt(`UPDATE cases SET status = 'EXEMPT', updated_at = ? WHERE project_id = ? AND case_id = ?`)
           .run(now, projectId, caseId)
-        this.storage.db
-          .prepare(
-            `INSERT INTO case_events (case_id, event_type, detail_json, created_at)
-             VALUES (?, 'EXEMPT', ?, ?)`,
+        this.storage
+          .stmt(
+            `INSERT INTO case_events (project_id, case_id, event_type, detail_json, created_at)
+             VALUES (?, ?, 'EXEMPT', ?, ?)`,
           )
-          .run(caseId, JSON.stringify({ precedentId: input.precedentId }), now)
+          .run(projectId, caseId, JSON.stringify({ precedentId: input.precedentId }), now)
       }
     })
 
@@ -230,22 +254,23 @@ export class CaseService {
   }
 
   findPrecedents(query: PrecedentQuery): PrecedentRecord[] {
-    const projectId = computePathId(query.projectRoot)
-    const rows = this.storage.db
-      .prepare('SELECT * FROM precedents WHERE project_id = ? ORDER BY created_at ASC')
-      .all(projectId) as Array<Record<string, unknown>>
-
     const queryTime = Date.parse(query.at)
     if (Number.isNaN(queryTime)) {
       throw new Error(`Invalid timestamp in precedent query: ${query.at}`)
     }
 
+    const projectId = computePathId(query.projectRoot)
+    const rows = this.storage
+      .stmt(
+        `SELECT * FROM precedents
+         WHERE project_id = ? AND target_object = ? AND allowed_operation = ? AND revoked = 0
+         ORDER BY created_at ASC`,
+      )
+      .all(projectId, query.targetObject, query.operation) as Array<Record<string, unknown>>
+
     return rows
       .map(mapPrecedentRow)
       .filter((p) => {
-        if (p.revoked) return false
-        if (p.targetObject !== query.targetObject) return false
-        if (p.allowedOperation !== query.operation) return false
         const fromMs = Date.parse(p.validFrom)
         const untilMs = Date.parse(p.validUntil)
         if (queryTime < fromMs || queryTime > untilMs) return false
@@ -280,8 +305,8 @@ export class CaseService {
         }
       }
 
-      const updated = this.storage.db
-        .prepare(
+      const updated = this.storage
+        .stmt(
           `UPDATE precedents SET used_count = used_count + 1, updated_at = ?
            WHERE project_id = ? AND precedent_id = ? AND revoked = 0 AND used_count < max_uses`,
         )
@@ -303,8 +328,8 @@ export class CaseService {
     const now = new Date().toISOString()
 
     return this.storage.inTransaction(() => {
-      const updated = this.storage.db
-        .prepare(
+      const updated = this.storage
+        .stmt(
           `UPDATE precedents SET revoked = 1, updated_at = ?
            WHERE project_id = ? AND precedent_id = ?`,
         )
@@ -320,30 +345,55 @@ export class CaseService {
 
   markGraduated(args: {
     readonly projectRoot: string
+    readonly worktreeRoot?: string
     readonly caseIds: readonly string[]
     readonly proposalId: string
     readonly revision: number
     readonly clauseRef: string
   }): { readonly ok: true; readonly graduatedCases: CaseRecord[] } | { readonly ok: false; readonly message: string } {
+    if (!args.caseIds || args.caseIds.length === 0) {
+      return { ok: false, message: 'At least one caseId is required to mark GRADUATED.' }
+    }
+
     const projectId = computePathId(args.projectRoot)
+    const worktreeId = args.worktreeRoot ? computePathId(args.worktreeRoot) : undefined
     const now = new Date().toISOString()
 
     return this.storage.inTransaction(() => {
-      const rev = this.storage.db
-        .prepare(
-          `SELECT r.revision_id, r.state, r.review_digest, d.decision_id
-           FROM revisions r
-           LEFT JOIN decisions d ON d.revision_id = r.revision_id
-           WHERE r.project_id = ? AND r.proposal_id = ? AND r.revision = ?`,
-        )
-        .get(projectId, args.proposalId, args.revision) as
-        | {
-            revision_id: string
-            state: string
-            review_digest: string
-            decision_id: string | null
+      type RevLookup = {
+        revision_id: string
+        state: string
+        review_digest: string
+        decision_id: string | null
+      }
+
+      let rev: RevLookup | undefined
+      if (worktreeId) {
+        rev = this.storage
+          .stmt(
+            `SELECT r.revision_id, r.state, r.review_digest, d.decision_id
+             FROM revisions r
+             LEFT JOIN decisions d ON d.revision_id = r.revision_id
+             WHERE r.project_id = ? AND r.worktree_id = ? AND r.proposal_id = ? AND r.revision = ?`,
+          )
+          .get(projectId, worktreeId, args.proposalId, args.revision) as RevLookup | undefined
+      } else {
+        const matches = this.storage
+          .stmt(
+            `SELECT r.revision_id, r.state, r.review_digest, d.decision_id
+             FROM revisions r
+             LEFT JOIN decisions d ON d.revision_id = r.revision_id
+             WHERE r.project_id = ? AND r.proposal_id = ? AND r.revision = ?`,
+          )
+          .all(projectId, args.proposalId, args.revision) as RevLookup[]
+        if (matches.length > 1) {
+          return {
+            ok: false,
+            message: `Ambiguous revision ${args.proposalId}@${args.revision} across multiple worktrees; specify worktreeRoot.`,
           }
-        | undefined
+        }
+        rev = matches[0]
+      }
 
       if (!rev) {
         return { ok: false, message: `Revision ${args.proposalId}@${args.revision} not found.` }
@@ -357,8 +407,16 @@ export class CaseService {
 
       const graduated: CaseRecord[] = []
       for (const caseId of args.caseIds) {
-        const updated = this.storage.db
-          .prepare(
+        const existing = this.getCaseById(projectId, caseId)
+        if (!existing) {
+          throw new Error(`Case ${caseId} not found in project when marking GRADUATED.`)
+        }
+        if (existing.status === 'GRADUATED') {
+          throw new Error(`Case ${caseId} is already GRADUATED.`)
+        }
+
+        const updated = this.storage
+          .stmt(
             `UPDATE cases SET
               status = 'GRADUATED',
               graduated_proposal_id = ?,
@@ -368,7 +426,7 @@ export class CaseService {
               graduated_decision_id = ?,
               graduated_clause_ref = ?,
               updated_at = ?
-             WHERE project_id = ? AND case_id = ?`,
+             WHERE project_id = ? AND case_id = ? AND status != 'GRADUATED'`,
           )
           .run(
             args.proposalId,
@@ -383,15 +441,16 @@ export class CaseService {
           )
 
         if (updated.changes !== 1) {
-          throw new Error(`Case ${caseId} not found in project when marking GRADUATED.`)
+          throw new Error(`Case ${caseId} could not be transitioned to GRADUATED.`)
         }
 
-        this.storage.db
-          .prepare(
-            `INSERT INTO case_events (case_id, event_type, detail_json, created_at)
-             VALUES (?, 'GRADUATED', ?, ?)`,
+        this.storage
+          .stmt(
+            `INSERT INTO case_events (project_id, case_id, event_type, detail_json, created_at)
+             VALUES (?, ?, 'GRADUATED', ?, ?)`,
           )
           .run(
+            projectId,
             caseId,
             JSON.stringify({
               proposalId: args.proposalId,
@@ -412,21 +471,23 @@ export class CaseService {
   }
 
   private getCaseById(projectId: string, caseId: string): CaseRecord | null {
-    const row = this.storage.db
-      .prepare('SELECT * FROM cases WHERE project_id = ? AND case_id = ?')
+    const row = this.storage
+      .stmt('SELECT * FROM cases WHERE project_id = ? AND case_id = ?')
       .get(projectId, caseId) as Record<string, unknown> | undefined
     return row ? mapCaseRow(row) : null
   }
 
   private getPrecedentById(projectId: string, precedentId: string): PrecedentRecord | null {
-    const row = this.storage.db
-      .prepare('SELECT * FROM precedents WHERE project_id = ? AND precedent_id = ?')
+    const row = this.storage
+      .stmt('SELECT * FROM precedents WHERE project_id = ? AND precedent_id = ?')
       .get(projectId, precedentId) as Record<string, unknown> | undefined
     return row ? mapPrecedentRow(row) : null
   }
 }
 
 function mapCaseRow(row: Record<string, unknown>): CaseRecord {
+  const anchorsRaw = String(row.anchors_json)
+  const scopeRaw = String(row.scope_json)
   return {
     caseId: String(row.case_id),
     projectId: String(row.project_id),
@@ -435,8 +496,8 @@ function mapCaseRow(row: Record<string, unknown>): CaseRecord {
     source: JSON.parse(String(row.source_json)) as CaseSourceRef,
     intent: String(row.intent),
     diffRef: String(row.diff_ref),
-    anchors: JSON.parse(String(row.anchors_json)) as Record<string, unknown>,
-    scope: JSON.parse(String(row.scope_json)) as Record<string, unknown>,
+    anchors: anchorsRaw === '{}' ? {} : (JSON.parse(anchorsRaw) as Record<string, unknown>),
+    scope: scopeRaw === '{}' ? {} : (JSON.parse(scopeRaw) as Record<string, unknown>),
     status: String(row.status) as CaseStatus,
     graduatedProposalId: row.graduated_proposal_id ? String(row.graduated_proposal_id) : null,
     graduatedRevisionId: row.graduated_revision_id ? String(row.graduated_revision_id) : null,

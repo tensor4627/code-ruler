@@ -99,7 +99,7 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
         }
         const binding = resolveBindingFromExec(ctx, exec.agent)
         const proposals = new ProposalService(getStorage())
-        if (args.proposalId && proposals.getReview({ ...binding, proposalId: args.proposalId })) {
+        if (args.proposalId && proposals.hasProposal(binding, args.proposalId)) {
           return proposals.reviseProposal({
             ...binding,
             proposalId: args.proposalId,
@@ -218,6 +218,13 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
           operation?: string
           at?: string
         }
+        if (args.at !== undefined && Number.isNaN(Date.parse(args.at))) {
+          return {
+            ok: false,
+            error: 'INVALID_TIMESTAMP',
+            message: `Invalid timestamp 'at': ${args.at}`,
+          }
+        }
         const binding = resolveBindingFromExec(ctx, exec.agent)
         const cases = new CaseService(getStorage())
         const caseList = cases.findCases({
@@ -276,7 +283,18 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
           })
         }
         if (!args.change) {
-          throw new Error('sdd_submit_audit mode=hotfix requires change record.')
+          return {
+            ok: false,
+            error: 'MISSING_CHANGE',
+            message: 'sdd_submit_audit mode=hotfix requires change record.',
+          }
+        }
+        if (typeof args.change.observedAt !== 'string' || Number.isNaN(Date.parse(args.change.observedAt))) {
+          return {
+            ok: false,
+            error: 'INVALID_OBSERVED_AT',
+            message: `Invalid change.observedAt timestamp: ${String(args.change.observedAt)}`,
+          }
         }
         const precedents =
           args.targetObject && args.operation

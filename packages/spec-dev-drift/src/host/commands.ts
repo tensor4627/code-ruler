@@ -1,9 +1,12 @@
-import { join, resolve } from 'node:path'
-import { CaseService } from '../cases/service.ts'
+import { join } from 'node:path'
+import { CaseService, type CaseStatus } from '../cases/service.ts'
 import { loadProjectConfig } from '../config/project-config.ts'
+import { RoleSettingsService, type SettingsScope } from '../config/role-settings.ts'
 import { ApplyService } from '../proposals/apply.ts'
 import { ProposalService, type DecisionChoice } from '../proposals/service.ts'
+import { resolveSafeWorktreePath } from '../proposals/snapshot.ts'
 import { exportReviewHtml } from '../review/html-renderer.ts'
+import type { SddRole } from '../roles/model-policy.ts'
 import { routeTask, type TaskKind } from '../roles/router.ts'
 import type { StateDatabase } from '../storage/db.ts'
 import {
@@ -14,6 +17,10 @@ import {
   type DshPluginContext,
 } from './dsh-types.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
+
+const VALID_ROLES = new Set<SddRole>(['spec', 'dev', 'drift'])
+const VALID_SCOPES = new Set<SettingsScope>(['profile', 'project'])
+const VALID_CASE_STATUSES = new Set<CaseStatus>(['OBSERVING', 'EXEMPT', 'GRADUATED'])
 
 function resolveBindingFromInvocation(
   ctx: DshPluginContext,
@@ -37,6 +44,21 @@ function parseProposalRev(spec: string): { readonly proposalId: string; readonly
   }
 }
 
+function formatHelp(): string {
+  return [
+    '/sdd status',
+    '/sdd config',
+    '/sdd route <bugfix|spec|audit>',
+    '/sdd cases [OBSERVING|EXEMPT|GRADUATED | clause <clauseRef>]',
+    '/sdd recover',
+    '/sdd settings list',
+    '/sdd settings set <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>',
+    '/sdd settings clear <profile|project> <spec|dev|drift>',
+    '/sdd review export <proposalId>[@<revision>] [relativeOutPath]',
+    '/sdd review <approve|return|reject> <proposalId>@<revision> <digestOr8Hex> [comment...]',
+  ].join('\n')
+}
+
 export function registerSddCommand(
   ctx: DshPluginContext,
   getStorage: () => StateDatabase,
@@ -44,12 +66,16 @@ export function registerSddCommand(
 ): () => void {
   return ctx.commands.register({
     name: 'sdd',
-    description: 'Spec / Dev / Drift 工作流入口（status | config | route | review）。',
-    input: { hint: 'status | config | route <bugfix|spec|audit> | review <export|approve|return|reject> ...' },
+    description: 'Spec / Dev / Drift 工作流入口（status | config | route | cases | recover | settings | review）。',
+    input: { hint: 'status | config | route | cases | recover | settings | review | help' },
     handler: async (invocation): Promise<DshCommandResult> => {
       const tokens = invocation.rawInput.trim().split(/\s+/).filter(Boolean)
       const sub = tokens[0] ?? 'status'
       const binding = resolveBindingFromInvocation(ctx, invocation)
+
+      if (sub === 'help' || sub === '--help' || sub === '-h') {
+        return { kind: 'success', text: formatHelp() }
+      }
 
       if (sub === 'config') {
         const cfg = loadProjectConfig(binding.projectRoot)
@@ -60,6 +86,9 @@ export function registerSddCommand(
 
       if (sub === 'route') {
         const kindArg = tokens[1]
+        if (kindArg && kindArg !== 'audit' && kindArg !== 'spec' && kindArg !== 'bugfix') {
+          return { kind: 'error', text: '用法: /sdd route <bugfix|spec|audit>' }
+        }
         const taskKind: TaskKind =
           kindArg === 'audit'
             ? 'audit'
@@ -83,6 +112,7 @@ export function registerSddCommand(
       const db = getStorage()
       const proposals = new ProposalService(db)
       const cases = new CaseService(db)
+      const settings = new RoleSettingsService(db)
 
       if (sub === 'status') {
         return {
@@ -91,7 +121,113 @@ export function registerSddCommand(
             projectRoot: binding.projectRoot,
             proposals: proposals.listProposals(binding),
             cases: cases.findCases({ projectRoot: binding.projectRoot }),
+            settings: settings.listSettings(binding.projectRoot),
           }),
+        }
+      }
+
+      if (sub === 'recover') {
+        const results = new ApplyService(db).recoverPending()
+        const allOk = results.every((r) => r.ok)
+        return {
+          kind: allOk ? 'success' : 'error',
+          text: JSON.stringify({ recoveredCount: results.length, results }),
+        }
+      }
+
+      if (sub === 'cases') {
+        const arg1 = tokens[1]
+        if (!arg1) {
+          return {
+            kind: 'success',
+            text: JSON.stringify({ cases: cases.findCases({ projectRoot: binding.projectRoot }) }),
+          }
+        }
+        if (arg1 === 'clause') {
+          const clauseRef = tokens[2]
+          if (!clauseRef) {
+            return { kind: 'error', text: '用法: /sdd cases clause <clauseRef>' }
+          }
+          return {
+            kind: 'success',
+            text: JSON.stringify({
+              clauseRef,
+              cases: cases.findCases({ projectRoot: binding.projectRoot, clauseRef }),
+            }),
+          }
+        }
+        const upper = arg1.toUpperCase() as CaseStatus
+        if (!VALID_CASE_STATUSES.has(upper)) {
+          return { kind: 'error', text: '用法: /sdd cases [OBSERVING|EXEMPT|GRADUATED | clause <clauseRef>]' }
+        }
+        return {
+          kind: 'success',
+          text: JSON.stringify({ cases: cases.findCases({ projectRoot: binding.projectRoot, status: upper }) }),
+        }
+      }
+
+      if (sub === 'settings') {
+        const action = tokens[1] ?? 'list'
+        if (action === 'list') {
+          return {
+            kind: 'success',
+            text: JSON.stringify({ settings: settings.listSettings(binding.projectRoot) }),
+          }
+        }
+
+        const scope = tokens[2] as SettingsScope | undefined
+        const role = tokens[3] as SddRole | undefined
+        if (!scope || !VALID_SCOPES.has(scope) || !role || !VALID_ROLES.has(role)) {
+          return {
+            kind: 'error',
+            text: '用法: /sdd settings <list | set <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]> | clear <profile|project> <spec|dev|drift>>',
+          }
+        }
+
+        if (action === 'clear') {
+          const cleared =
+            scope === 'profile'
+              ? settings.clearProfileOverride(role)
+              : settings.clearProjectOverride(binding.projectRoot, role)
+          return { kind: 'success', text: JSON.stringify({ cleared, scope, role }) }
+        }
+
+        if (action === 'set') {
+          const modeOrProvider = tokens[4]
+          if (!modeOrProvider) {
+            return {
+              kind: 'error',
+              text: '用法: /sdd settings set <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>',
+            }
+          }
+          const override =
+            modeOrProvider === 'inherit'
+              ? ({ mode: 'inherit' } as const)
+              : tokens[5]
+                ? {
+                    mode: 'explicit' as const,
+                    provider: modeOrProvider,
+                    model: tokens[5],
+                    ...(tokens[6] ? { reasoningEffort: tokens[6] } : {}),
+                  }
+                : null
+
+          if (!override) {
+            return {
+              kind: 'error',
+              text: '必须同时提供 provider 与 model（或指定 inherit）。',
+            }
+          }
+          const saved =
+            scope === 'profile'
+              ? settings.setProfileOverride(role, override)
+              : settings.setProjectOverride(binding.projectRoot, role, override)
+          return { kind: 'success', text: JSON.stringify({ saved }) }
+        }
+
+        return {
+          kind: 'error',
+          text: '用法: /sdd settings <list|set|clear> ...',
         }
       }
 
@@ -114,9 +250,16 @@ export function registerSddCommand(
           if (!view) {
             return { kind: 'error', text: `未找到提案 ${targetRaw}` }
           }
-          const outFile = tokens[3]
-            ? resolve(binding.worktreeRoot, tokens[3])
-            : join(db.dbPath, '..', `review-${view.proposalId}-r${view.revision}.html`)
+          let outFile: string
+          if (tokens[3]) {
+            const safeOut = resolveSafeWorktreePath(binding.worktreeRoot, tokens[3])
+            if (!safeOut.ok) {
+              return { kind: 'error', text: `导出路径不安全或超出工作树范围 (${safeOut.reason}): ${safeOut.detail}` }
+            }
+            outFile = safeOut.absPath
+          } else {
+            outFile = join(db.dbPath, '..', `review-${view.proposalId}-r${view.revision}.html`)
+          }
           exportReviewHtml(view, outFile)
           return {
             kind: 'success',
@@ -151,15 +294,20 @@ export function registerSddCommand(
             decision: action as DecisionChoice,
             comment,
           })
-          return outcome.ok
-            ? { kind: 'success', text: JSON.stringify(outcome) }
-            : { kind: 'error', text: JSON.stringify(outcome) }
+          if (!outcome.ok) {
+            return { kind: 'error', text: JSON.stringify(outcome) }
+          }
+          const applyFailed = outcome.applyResult !== null && !outcome.applyResult.ok
+          return {
+            kind: applyFailed ? 'error' : 'success',
+            text: JSON.stringify(outcome),
+          }
         }
       }
 
       return {
         kind: 'error',
-        text: '未知子命令。支持: /sdd status | config | route | review',
+        text: '未知子命令。支持: /sdd status | config | route | cases | recover | settings | review | help',
       }
     },
   })

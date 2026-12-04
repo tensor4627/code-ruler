@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { normalizeWorktreeRelativePath } from '../proposals/snapshot.ts'
+import { renameWithRetry } from '../proposals/apply.ts'
+import { normalizeWorktreeRelativePath, resolveSafeWorktreePath } from '../proposals/snapshot.ts'
 
 export const PROJECT_CONFIG_REL_PATH = '.dsh/spec-dev-drift.json'
 
@@ -50,10 +52,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function validateRelativePathArray(fieldName: string, raw: unknown): readonly string[] | string {
   if (!Array.isArray(raw)) return `${fieldName} must be an array of relative paths.`
   const normalized: string[] = []
+  const seenLower = new Set<string>()
   for (const item of raw) {
     if (typeof item !== 'string') return `${fieldName} entries must be strings.`
     const check = normalizeWorktreeRelativePath(item)
     if (!check.ok) return `${fieldName} contains invalid path "${item}": ${check.detail}`
+    const lower = check.relPath.toLowerCase()
+    if (seenLower.has(lower)) {
+      return `${fieldName} contains duplicate path entry: ${check.relPath}`
+    }
+    seenLower.add(lower)
     normalized.push(check.relPath)
   }
   return normalized
@@ -101,6 +109,7 @@ export function validateProjectConfig(raw: unknown):
     return { ok: false, message: 'verification must be an array of { id, description }.' }
   }
   const verification: ProjectVerificationEntry[] = []
+  const seenVerificationIds = new Set<string>()
   for (const entry of raw.verification) {
     if (!isPlainRecord(entry)) {
       return { ok: false, message: 'verification entries must be objects.' }
@@ -116,7 +125,12 @@ export function validateProjectConfig(raw: unknown):
     if (typeof entry.id !== 'string' || !entry.id.trim() || typeof entry.description !== 'string' || !entry.description.trim()) {
       return { ok: false, message: 'verification entries require non-empty id and description.' }
     }
-    verification.push({ id: entry.id.trim(), description: entry.description.trim() })
+    const id = entry.id.trim()
+    if (seenVerificationIds.has(id)) {
+      return { ok: false, message: `Duplicate verification entry id: ${id}` }
+    }
+    seenVerificationIds.add(id)
+    verification.push({ id, description: entry.description.trim() })
   }
 
   return {
@@ -133,31 +147,44 @@ export function validateProjectConfig(raw: unknown):
 
 export function loadProjectConfig(projectRoot: string): LoadProjectConfigResult {
   const configPath = join(projectRoot, PROJECT_CONFIG_REL_PATH)
-  if (!existsSync(configPath)) {
+  const safe = resolveSafeWorktreePath(projectRoot, PROJECT_CONFIG_REL_PATH)
+  if (!safe.ok) {
+    if (safe.reason === 'invalid_path' && !existsSync(projectRoot)) {
+      return {
+        ok: true,
+        configured: false,
+        configPath,
+        config: DEFAULT_UNCONFIGURED_CONFIG,
+      }
+    }
+    return { ok: false, configPath, message: `Unsafe config path ${PROJECT_CONFIG_REL_PATH}: ${safe.detail}` }
+  }
+
+  if (!existsSync(safe.absPath)) {
     return {
       ok: true,
       configured: false,
-      configPath,
+      configPath: safe.absPath,
       config: DEFAULT_UNCONFIGURED_CONFIG,
     }
   }
 
   let parsed: unknown
   try {
-    parsed = JSON.parse(readFileSync(configPath, 'utf8'))
+    parsed = JSON.parse(readFileSync(safe.absPath, 'utf8'))
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)
-    return { ok: false, configPath, message: `Failed to parse ${PROJECT_CONFIG_REL_PATH}: ${msg}` }
+    return { ok: false, configPath: safe.absPath, message: `Failed to parse ${PROJECT_CONFIG_REL_PATH}: ${msg}` }
   }
 
   const validated = validateProjectConfig(parsed)
   if (!validated.ok) {
-    return { ok: false, configPath, message: validated.message }
+    return { ok: false, configPath: safe.absPath, message: validated.message }
   }
   return {
     ok: true,
     configured: true,
-    configPath,
+    configPath: safe.absPath,
     config: validated.config,
   }
 }
@@ -168,10 +195,35 @@ export function saveProjectConfig(projectRoot: string, rawConfig: unknown):
   const validated = validateProjectConfig(rawConfig)
   if (!validated.ok) return validated
 
-  const configPath = join(projectRoot, PROJECT_CONFIG_REL_PATH)
+  mkdirSync(projectRoot, { recursive: true })
+  const safe = resolveSafeWorktreePath(projectRoot, PROJECT_CONFIG_REL_PATH)
+  if (!safe.ok) {
+    return { ok: false, message: `Unsafe config path ${PROJECT_CONFIG_REL_PATH}: ${safe.detail}` }
+  }
+
+  const configPath = safe.absPath
   mkdirSync(dirname(configPath), { recursive: true })
-  const tmpPath = `${configPath}.tmp-${process.pid}`
-  writeFileSync(tmpPath, JSON.stringify(validated.config, null, 2) + '\n', 'utf8')
-  renameSync(tmpPath, configPath)
+  const tmpPath = `${configPath}.sdd-tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+  const payload = Buffer.from(JSON.stringify(validated.config, null, 2) + '\n', 'utf8')
+  const fd = openSync(tmpPath, 'wx')
+  try {
+    let offset = 0
+    while (offset < payload.length) {
+      offset += writeSync(fd, payload, offset, payload.length - offset)
+    }
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    renameWithRetry(tmpPath, configPath)
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Best-effort cleanup of temp file.
+    }
+    throw err
+  }
   return { ok: true, configPath, config: validated.config }
 }

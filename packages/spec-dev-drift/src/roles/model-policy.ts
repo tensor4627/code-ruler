@@ -59,8 +59,9 @@ export type ResolveRoleModelResult =
       readonly suggestedFixes: readonly string[]
     }
 
-function isEmptyOverride(ov: PartialModelOverride | undefined): boolean {
-  if (!ov || ov.mode === 'inherit') return true
+function isUnsetOverride(ov: PartialModelOverride | undefined): boolean {
+  if (!ov) return true
+  if (ov.mode === 'inherit' || ov.mode === 'explicit') return false
   return (
     ov.provider === undefined &&
     ov.model === undefined &&
@@ -72,9 +73,23 @@ function selectWinningLayer(input: ResolveRoleModelInput): {
   readonly layer: 'explicit' | 'project' | 'profile' | 'inherit'
   readonly override: PartialModelOverride | undefined
 } {
-  if (!isEmptyOverride(input.explicit)) return { layer: 'explicit', override: input.explicit }
-  if (!isEmptyOverride(input.projectUserOverride)) return { layer: 'project', override: input.projectUserOverride }
-  if (!isEmptyOverride(input.profileUserOverride)) return { layer: 'profile', override: input.profileUserOverride }
+  const candidates: Array<{
+    readonly layer: 'explicit' | 'project' | 'profile'
+    readonly override: PartialModelOverride | undefined
+  }> = [
+    { layer: 'explicit', override: input.explicit },
+    { layer: 'project', override: input.projectUserOverride },
+    { layer: 'profile', override: input.profileUserOverride },
+  ]
+
+  for (const c of candidates) {
+    if (isUnsetOverride(c.override)) continue
+    // Explicit `mode: 'inherit'` at a higher precedence layer shadows lower layers and inherits parent!
+    if (c.override?.mode === 'inherit') {
+      return { layer: 'inherit', override: undefined }
+    }
+    return { layer: c.layer, override: c.override }
+  }
   return { layer: 'inherit', override: undefined }
 }
 
@@ -94,6 +109,19 @@ export function resolveRoleModel(input: ResolveRoleModelInput): ResolveRoleModel
   }
 
   const ov = chosen.override
+  const blankProvider = typeof ov.provider === 'string' && ov.provider.trim().length === 0
+  const blankModel = typeof ov.model === 'string' && ov.model.trim().length === 0
+  const blankEffort = typeof ov.reasoningEffort === 'string' && ov.reasoningEffort.trim().length === 0
+  if (blankProvider || blankModel || blankEffort) {
+    return {
+      ok: false,
+      role: input.role,
+      code: 'INCOMPLETE_MODEL_OVERRIDE',
+      message: `Role '${input.role}' override contains blank provider, model, or reasoningEffort value.`,
+      suggestedFixes: ['inherit_parent_once', 'supply_non_empty_model_fields'],
+    }
+  }
+
   const hasProvider = typeof ov.provider === 'string' && ov.provider.trim().length > 0
   const hasModel = typeof ov.model === 'string' && ov.model.trim().length > 0
   const hasEffort = typeof ov.reasoningEffort === 'string' && ov.reasoningEffort.trim().length > 0
@@ -105,6 +133,16 @@ export function resolveRoleModel(input: ResolveRoleModelInput): ResolveRoleModel
       code: 'INCOMPLETE_MODEL_OVERRIDE',
       message: `Role '${input.role}' override must supply both provider and model together.`,
       suggestedFixes: ['inherit_parent_once', 'supply_both_provider_and_model'],
+    }
+  }
+
+  if (!hasProvider && !hasModel && !hasEffort) {
+    return {
+      ok: false,
+      role: input.role,
+      code: 'INCOMPLETE_MODEL_OVERRIDE',
+      message: `Role '${input.role}' explicit override must supply provider+model and/or reasoningEffort.`,
+      suggestedFixes: ['inherit_parent_once', 'supply_model_or_reasoning_effort'],
     }
   }
 
@@ -120,17 +158,7 @@ export function resolveRoleModel(input: ResolveRoleModelInput): ResolveRoleModel
   } else {
     effectiveProvider = ov.provider!.trim()
     effectiveModel = ov.model!.trim()
-    const routeChanged =
-      effectiveProvider !== input.parentRoute.provider || effectiveModel !== input.parentRoute.model
-    if (hasEffort) {
-      effectiveEffort = ov.reasoningEffort!.trim()
-    } else if (!routeChanged) {
-      // Same provider/model without explicit effort: clear or adopt model default (do not force incompatible effort).
-      effectiveEffort = undefined
-    } else {
-      // Switched model without explicit effort: clear inherited effort so target model uses its default.
-      effectiveEffort = undefined
-    }
+    effectiveEffort = hasEffort ? ov.reasoningEffort!.trim() : undefined
   }
 
   // Enforce session route allowlist

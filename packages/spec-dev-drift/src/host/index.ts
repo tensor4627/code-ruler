@@ -13,6 +13,7 @@ export function apply(ctx: DshPluginContext): void {
   let storage: StateDatabase | null = null
   let diagnostics: M0DiagnosticsController | null = null
   const approval = new TrustedApprovalAdapter()
+  const fallbackDisposers: Array<() => void> = []
 
   const getStorage = (): StateDatabase => {
     if (!storage) {
@@ -22,6 +23,14 @@ export function apply(ctx: DshPluginContext): void {
   }
 
   const cleanup = (): void => {
+    while (fallbackDisposers.length > 0) {
+      const dispose = fallbackDisposers.pop()
+      try {
+        dispose?.()
+      } catch {
+        // Ignore disposer errors during host teardown.
+      }
+    }
     if (diagnostics) {
       diagnostics.close()
       diagnostics = null
@@ -39,7 +48,7 @@ export function apply(ctx: DshPluginContext): void {
   }
 
   // 1. Register human-facing /sdd command
-  registerSddCommand(ctx, getStorage, approval)
+  fallbackDisposers.push(registerSddCommand(ctx, getStorage, approval))
 
   // 2. Register bundled role skills (sdd-spec, sdd-dev, sdd-drift) when skills registry is mounted
   if (typeof ctx.inject === 'function') {
@@ -47,7 +56,10 @@ export function apply(ctx: DshPluginContext): void {
       return skillCtx.skills?.registerProvider(createBundledSkillProvider)
     })
   } else {
-    resolveHostService(ctx, 'skills')?.registerProvider(createBundledSkillProvider)
+    const skills = resolveHostService(ctx, 'skills')
+    if (skills) {
+      fallbackDisposers.push(skills.registerProvider(createBundledSkillProvider))
+    }
   }
 
   // 3. Register non-authorizing model tools when tools service is mounted
@@ -56,21 +68,23 @@ export function apply(ctx: DshPluginContext): void {
       return registerSddTools(toolCtx, getStorage)
     })
   } else if (resolveHostService(ctx, 'tools')) {
-    registerSddTools(ctx, getStorage)
+    fallbackDisposers.push(registerSddTools(ctx, getStorage))
   }
 
   // 4. Gate M0 diagnostics command behind explicit environment flag
   if (process.env.SDD_M0_DIAGNOSTICS === '1') {
-    ctx.commands.register({
-      name: 'sdd-m0-store',
-      description: 'M0 持久化、可信确认与只读审计诊断（仅在 SDD_M0_DIAGNOSTICS=1 时启用）。',
-      input: { hint: 'selftest | crash-after-decision | crash-after-file | recover | status | auth-demo | auth-demo-stale | drift-audit-probe' },
-      handler: (invocation) => {
-        if (!diagnostics) {
-          diagnostics = new M0DiagnosticsController()
-        }
-        return diagnostics.handleInvocation(ctx, invocation)
-      },
-    })
+    fallbackDisposers.push(
+      ctx.commands.register({
+        name: 'sdd-m0-store',
+        description: 'M0 持久化、可信确认与只读审计诊断（仅在 SDD_M0_DIAGNOSTICS=1 时启用）。',
+        input: { hint: 'selftest | crash-after-decision | crash-after-file | recover | status | auth-demo | auth-demo-stale | drift-audit-probe' },
+        handler: (invocation) => {
+          if (!diagnostics) {
+            diagnostics = new M0DiagnosticsController()
+          }
+          return diagnostics.handleInvocation(ctx, invocation)
+        },
+      }),
+    )
   }
 }

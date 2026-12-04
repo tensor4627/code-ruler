@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { ProjectConfig } from '../config/project-config.ts'
-import { computePathId } from '../core/digest.ts'
+import { resolveBindingIds } from '../core/digest.ts'
 import type { StateDatabase } from '../storage/db.ts'
 import type { SddRole } from './model-policy.ts'
 
@@ -24,8 +24,14 @@ export interface RouteTaskResult {
   readonly reason: string
 }
 
+const MAX_PARALLEL_DEV_CAP = 4
+
 export function routeTask(input: RouteTaskInput): RouteTaskResult {
-  const maxParallelDev = input.maxParallelDev ?? 2
+  const rawParallel = input.maxParallelDev ?? 2
+  if (!Number.isInteger(rawParallel) || rawParallel < 1) {
+    throw new RangeError(`maxParallelDev must be a positive integer (received ${rawParallel}).`)
+  }
+  const maxParallelDev = Math.min(MAX_PARALLEL_DEV_CAP, rawParallel)
   const auditTriggers = new Set(input.projectConfig.auditOn)
 
   if (input.taskKind === 'audit') {
@@ -103,14 +109,13 @@ export class HandoffService {
     readonly toRole: SddRole | 'maintainer'
     readonly payload: HandoffPayload
   }): HandoffRecord {
-    const projectId = computePathId(args.projectRoot)
-    const worktreeId = computePathId(args.worktreeRoot)
+    const { projectId, worktreeId } = resolveBindingIds(args)
     const handoffId = `HO-${randomUUID().slice(0, 12)}`
     const createdAt = new Date().toISOString()
 
     this.storage.inTransaction(() => {
-      this.storage.db
-        .prepare(
+      this.storage
+        .stmt(
           `INSERT INTO handoffs (
             handoff_id, project_id, worktree_id, from_role, to_role, payload_json, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -138,10 +143,9 @@ export class HandoffService {
   }
 
   listHandoffs(binding: { readonly projectRoot: string; readonly worktreeRoot: string }): HandoffRecord[] {
-    const projectId = computePathId(binding.projectRoot)
-    const worktreeId = computePathId(binding.worktreeRoot)
-    const rows = this.storage.db
-      .prepare(
+    const { projectId, worktreeId } = resolveBindingIds(binding)
+    const rows = this.storage
+      .stmt(
         `SELECT handoff_id, project_id, worktree_id, from_role, to_role, payload_json, created_at
          FROM handoffs WHERE project_id = ? AND worktree_id = ? ORDER BY created_at ASC`,
       )

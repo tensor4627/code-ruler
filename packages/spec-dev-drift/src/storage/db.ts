@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 
-export const CURRENT_SCHEMA_VERSION = 1
+export const CURRENT_SCHEMA_VERSION = 2
 
 export type RevisionState =
   | 'draft'
@@ -15,6 +15,7 @@ export type RevisionState =
   | 'baseline_changed'
   | 'applying'
   | 'applied'
+  | 'apply_conflict'
 
 export function resolveDefaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.SDD_DATA_DIR?.trim()
@@ -26,9 +27,52 @@ export function resolveDefaultDataDir(env: NodeJS.ProcessEnv = process.env): str
   return join(baseHome, 'plugin-data', 'spec-dev-drift', 'v1')
 }
 
+const V2_INDEXES_AND_SETTINGS_DDL = `
+  CREATE TABLE IF NOT EXISTS role_model_settings (
+    scope TEXT NOT NULL CHECK (scope IN ('profile', 'project')),
+    scope_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('spec', 'dev', 'drift')),
+    mode TEXT NOT NULL CHECK (mode IN ('inherit', 'explicit')),
+    provider TEXT,
+    model TEXT,
+    reasoning_effort TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, scope_id, role)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_proposals_project_worktree
+    ON proposals(project_id, worktree_id, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_revisions_project_short_code
+    ON revisions(project_id, worktree_id, short_code);
+
+  CREATE INDEX IF NOT EXISTS idx_revisions_project_digest
+    ON revisions(project_id, worktree_id, review_digest);
+
+  CREATE INDEX IF NOT EXISTS idx_cases_project_status
+    ON cases(project_id, status, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_cases_project_clause
+    ON cases(project_id, graduated_clause_ref);
+
+  CREATE INDEX IF NOT EXISTS idx_case_events_project_case
+    ON case_events(project_id, case_id);
+
+  CREATE INDEX IF NOT EXISTS idx_precedents_lookup
+    ON precedents(project_id, target_object, allowed_operation, revoked);
+
+  CREATE INDEX IF NOT EXISTS idx_handoffs_project_worktree
+    ON handoffs(project_id, worktree_id, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_apply_operations_status
+    ON apply_operations(status, created_at);
+`
+
 export class StateDatabase {
   readonly dbPath: string
   readonly db: DatabaseSync
+  private readonly stmtCache = new Map<string, StatementSync>()
+  private txDepth = 0
   private closed = false
 
   constructor(dataDir?: string) {
@@ -46,6 +90,15 @@ export class StateDatabase {
     this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA foreign_keys = ON;')
     this.db.exec('PRAGMA synchronous = FULL;')
+  }
+
+  stmt(sql: string): StatementSync {
+    let cached = this.stmtCache.get(sql)
+    if (!cached) {
+      cached = this.db.prepare(sql)
+      this.stmtCache.set(sql, cached)
+    }
+    return cached
   }
 
   private ensureSchema(existedBefore: boolean): void {
@@ -70,6 +123,12 @@ export class StateDatabase {
       )
     }
 
+    if (existedBefore && existingVersion === 1) {
+      this.backup(`pre-migrate-v1-${Date.now()}`)
+      this.migrateV1ToV2()
+      return
+    }
+
     if (existedBefore && existingVersion > 0 && existingVersion < CURRENT_SCHEMA_VERSION) {
       this.backup(`pre-migrate-v${existingVersion}-${Date.now()}`)
     }
@@ -87,18 +146,16 @@ export class StateDatabase {
         );
 
         CREATE TABLE IF NOT EXISTS proposals (
-          proposal_id TEXT PRIMARY KEY,
+          proposal_id TEXT NOT NULL,
           project_id TEXT NOT NULL,
           worktree_id TEXT NOT NULL,
           title TEXT NOT NULL,
           current_revision INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, worktree_id, proposal_id),
           FOREIGN KEY (project_id, worktree_id) REFERENCES projects(project_id, worktree_id)
         );
-
-        CREATE INDEX IF NOT EXISTS idx_proposals_project_worktree
-          ON proposals(project_id, worktree_id);
 
         CREATE TABLE IF NOT EXISTS revisions (
           revision_id TEXT PRIMARY KEY,
@@ -106,25 +163,28 @@ export class StateDatabase {
           project_id TEXT NOT NULL,
           worktree_id TEXT NOT NULL,
           revision INTEGER NOT NULL,
-          state TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (
+            state IN (
+              'draft', 'pending_review', 'approved', 'rejected', 'returned',
+              'superseded', 'baseline_changed', 'applying', 'applied', 'apply_conflict'
+            )
+          ),
           rationale TEXT NOT NULL,
           evidence_version TEXT NOT NULL,
           review_digest TEXT NOT NULL,
           short_code TEXT NOT NULL,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
-          UNIQUE(proposal_id, revision),
-          FOREIGN KEY (proposal_id) REFERENCES proposals(proposal_id) ON DELETE CASCADE
+          UNIQUE(project_id, worktree_id, proposal_id, revision),
+          FOREIGN KEY (project_id, worktree_id, proposal_id)
+            REFERENCES proposals(project_id, worktree_id, proposal_id) ON DELETE CASCADE
         );
-
-        CREATE INDEX IF NOT EXISTS idx_revisions_project_short_code
-          ON revisions(project_id, worktree_id, short_code);
 
         CREATE TABLE IF NOT EXISTS revision_files (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           revision_id TEXT NOT NULL,
           path TEXT NOT NULL,
-          op TEXT NOT NULL,
+          op TEXT NOT NULL CHECK (op IN ('add', 'modify', 'delete')),
           before_exists INTEGER NOT NULL,
           after_exists INTEGER NOT NULL,
           before_sha TEXT,
@@ -144,7 +204,7 @@ export class StateDatabase {
           project_id TEXT NOT NULL,
           worktree_id TEXT NOT NULL,
           review_digest TEXT NOT NULL,
-          decision TEXT NOT NULL,
+          decision TEXT NOT NULL CHECK (decision IN ('approve', 'return', 'reject')),
           comment TEXT NOT NULL,
           source_json TEXT NOT NULL,
           op_id TEXT NOT NULL UNIQUE,
@@ -160,7 +220,7 @@ export class StateDatabase {
           project_id TEXT NOT NULL,
           worktree_id TEXT NOT NULL,
           worktree_root TEXT NOT NULL,
-          status TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('applying', 'applied', 'conflict')),
           error_message TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
@@ -172,11 +232,11 @@ export class StateDatabase {
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           apply_op_id TEXT NOT NULL,
           path TEXT NOT NULL,
-          op TEXT NOT NULL,
+          op TEXT NOT NULL CHECK (op IN ('add', 'modify', 'delete')),
           before_sha TEXT,
           after_sha TEXT,
           after_blob BLOB,
-          status TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'conflict')),
           detail TEXT,
           updated_at TEXT NOT NULL,
           UNIQUE(apply_op_id, path),
@@ -194,7 +254,7 @@ export class StateDatabase {
         );
 
         CREATE TABLE IF NOT EXISTS cases (
-          case_id TEXT PRIMARY KEY,
+          case_id TEXT NOT NULL,
           project_id TEXT NOT NULL,
           worktree_id TEXT NOT NULL,
           source_key TEXT NOT NULL,
@@ -203,7 +263,7 @@ export class StateDatabase {
           diff_ref TEXT NOT NULL,
           anchors_json TEXT NOT NULL,
           scope_json TEXT NOT NULL,
-          status TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('OBSERVING', 'EXEMPT', 'GRADUATED')),
           graduated_proposal_id TEXT,
           graduated_revision_id TEXT,
           graduated_revision INTEGER,
@@ -212,20 +272,22 @@ export class StateDatabase {
           graduated_clause_ref TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, case_id),
           UNIQUE(project_id, source_key)
         );
 
         CREATE TABLE IF NOT EXISTS case_events (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_id TEXT NOT NULL,
           case_id TEXT NOT NULL,
           event_type TEXT NOT NULL,
           detail_json TEXT NOT NULL,
           created_at TEXT NOT NULL,
-          FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE CASCADE
+          FOREIGN KEY (project_id, case_id) REFERENCES cases(project_id, case_id) ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS precedents (
-          precedent_id TEXT PRIMARY KEY,
+          precedent_id TEXT NOT NULL,
           project_id TEXT NOT NULL,
           case_ids_json TEXT NOT NULL,
           ruling_text TEXT NOT NULL,
@@ -234,14 +296,17 @@ export class StateDatabase {
           allowed_operation TEXT NOT NULL,
           valid_from TEXT NOT NULL,
           valid_until TEXT NOT NULL,
-          max_uses INTEGER NOT NULL,
-          used_count INTEGER NOT NULL DEFAULT 0,
-          revoked INTEGER NOT NULL DEFAULT 0,
+          max_uses INTEGER NOT NULL CHECK (max_uses > 0),
+          used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0 AND used_count <= max_uses),
+          revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
           revision_id TEXT,
           review_digest TEXT,
           created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (project_id, precedent_id)
         );
+
+        ${V2_INDEXES_AND_SETTINGS_DDL}
       `)
 
       this.db
@@ -250,19 +315,302 @@ export class StateDatabase {
     })
   }
 
+  private migrateV1ToV2(): void {
+    this.db.exec('PRAGMA foreign_keys = OFF;')
+    try {
+      this.inTransaction(() => {
+        this.db.exec(`
+          CREATE TABLE proposals_v2 (
+            proposal_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            worktree_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            current_revision INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, worktree_id, proposal_id),
+            FOREIGN KEY (project_id, worktree_id) REFERENCES projects(project_id, worktree_id)
+          );
+          INSERT INTO proposals_v2 (proposal_id, project_id, worktree_id, title, current_revision, created_at, updated_at)
+          SELECT proposal_id, project_id, worktree_id, title, current_revision, created_at, updated_at FROM proposals;
+
+          CREATE TABLE revisions_v2 (
+            revision_id TEXT PRIMARY KEY,
+            proposal_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            worktree_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (
+              state IN (
+                'draft', 'pending_review', 'approved', 'rejected', 'returned',
+                'superseded', 'baseline_changed', 'applying', 'applied', 'apply_conflict'
+              )
+            ),
+            rationale TEXT NOT NULL,
+            evidence_version TEXT NOT NULL,
+            review_digest TEXT NOT NULL,
+            short_code TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(project_id, worktree_id, proposal_id, revision),
+            FOREIGN KEY (project_id, worktree_id, proposal_id)
+              REFERENCES proposals(project_id, worktree_id, proposal_id) ON DELETE CASCADE
+          );
+          INSERT INTO revisions_v2 (
+            revision_id, proposal_id, project_id, worktree_id, revision, state,
+            rationale, evidence_version, review_digest, short_code, created_at, updated_at
+          )
+          SELECT
+            revision_id, proposal_id, project_id, worktree_id, revision, state,
+            rationale, evidence_version, review_digest, short_code, created_at, updated_at
+          FROM revisions;
+
+          CREATE TABLE revision_files_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            revision_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            op TEXT NOT NULL CHECK (op IN ('add', 'modify', 'delete')),
+            before_exists INTEGER NOT NULL,
+            after_exists INTEGER NOT NULL,
+            before_sha TEXT,
+            after_sha TEXT,
+            before_blob BLOB,
+            after_blob BLOB,
+            diff_patch TEXT NOT NULL,
+            UNIQUE(revision_id, path),
+            FOREIGN KEY (revision_id) REFERENCES revisions(revision_id) ON DELETE CASCADE
+          );
+          INSERT INTO revision_files_v2 (
+            id, revision_id, path, op, before_exists, after_exists,
+            before_sha, after_sha, before_blob, after_blob, diff_patch
+          )
+          SELECT
+            id, revision_id, path, op, before_exists, after_exists,
+            before_sha, after_sha, before_blob, after_blob, diff_patch
+          FROM revision_files;
+
+          CREATE TABLE decisions_v2 (
+            decision_id TEXT PRIMARY KEY,
+            proposal_id TEXT NOT NULL,
+            revision_id TEXT NOT NULL UNIQUE,
+            revision INTEGER NOT NULL,
+            project_id TEXT NOT NULL,
+            worktree_id TEXT NOT NULL,
+            review_digest TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK (decision IN ('approve', 'return', 'reject')),
+            comment TEXT NOT NULL,
+            source_json TEXT NOT NULL,
+            op_id TEXT NOT NULL UNIQUE,
+            decided_at TEXT NOT NULL,
+            FOREIGN KEY (revision_id) REFERENCES revisions(revision_id) ON DELETE CASCADE
+          );
+          INSERT INTO decisions_v2 (
+            decision_id, proposal_id, revision_id, revision, project_id, worktree_id,
+            review_digest, decision, comment, source_json, op_id, decided_at
+          )
+          SELECT
+            decision_id, proposal_id, revision_id, revision, project_id, worktree_id,
+            review_digest, decision, comment, source_json, op_id, decided_at
+          FROM decisions;
+
+          CREATE TABLE apply_operations_v2 (
+            apply_op_id TEXT PRIMARY KEY,
+            decision_id TEXT NOT NULL UNIQUE,
+            proposal_id TEXT NOT NULL,
+            revision_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            worktree_id TEXT NOT NULL,
+            worktree_root TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('applying', 'applied', 'conflict')),
+            error_message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (decision_id) REFERENCES decisions(decision_id) ON DELETE CASCADE,
+            FOREIGN KEY (revision_id) REFERENCES revisions(revision_id) ON DELETE CASCADE
+          );
+          INSERT INTO apply_operations_v2 (
+            apply_op_id, decision_id, proposal_id, revision_id, project_id,
+            worktree_id, worktree_root, status, error_message, created_at, updated_at
+          )
+          SELECT
+            apply_op_id, decision_id, proposal_id, revision_id, project_id,
+            worktree_id, worktree_root, status, error_message, created_at, updated_at
+          FROM apply_operations;
+
+          CREATE TABLE apply_files_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            apply_op_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            op TEXT NOT NULL CHECK (op IN ('add', 'modify', 'delete')),
+            before_sha TEXT,
+            after_sha TEXT,
+            after_blob BLOB,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'conflict')),
+            detail TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE(apply_op_id, path),
+            FOREIGN KEY (apply_op_id) REFERENCES apply_operations(apply_op_id) ON DELETE CASCADE
+          );
+          INSERT INTO apply_files_v2 (
+            id, apply_op_id, path, op, before_sha, after_sha, after_blob, status, detail, updated_at
+          )
+          SELECT
+            id, apply_op_id, path, op, before_sha, after_sha, after_blob, status, detail, updated_at
+          FROM apply_files;
+
+          CREATE TABLE cases_v2 (
+            case_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            worktree_id TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            source_json TEXT NOT NULL,
+            intent TEXT NOT NULL,
+            diff_ref TEXT NOT NULL,
+            anchors_json TEXT NOT NULL,
+            scope_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('OBSERVING', 'EXEMPT', 'GRADUATED')),
+            graduated_proposal_id TEXT,
+            graduated_revision_id TEXT,
+            graduated_revision INTEGER,
+            graduated_digest TEXT,
+            graduated_decision_id TEXT,
+            graduated_clause_ref TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, case_id),
+            UNIQUE(project_id, source_key)
+          );
+          INSERT INTO cases_v2 (
+            case_id, project_id, worktree_id, source_key, source_json, intent, diff_ref,
+            anchors_json, scope_json, status, graduated_proposal_id, graduated_revision_id,
+            graduated_revision, graduated_digest, graduated_decision_id, graduated_clause_ref,
+            created_at, updated_at
+          )
+          SELECT
+            case_id, project_id, worktree_id, source_key, source_json, intent, diff_ref,
+            anchors_json, scope_json, status, graduated_proposal_id, graduated_revision_id,
+            graduated_revision, graduated_digest, graduated_decision_id, graduated_clause_ref,
+            created_at, updated_at
+          FROM cases;
+
+          CREATE TABLE case_events_v2 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            detail_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (project_id, case_id) REFERENCES cases(project_id, case_id) ON DELETE CASCADE
+          );
+          INSERT INTO case_events_v2 (id, project_id, case_id, event_type, detail_json, created_at)
+          SELECT e.id, c.project_id, e.case_id, e.event_type, e.detail_json, e.created_at
+          FROM case_events e
+          JOIN cases c ON c.case_id = e.case_id;
+
+          CREATE TABLE precedents_v2 (
+            precedent_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            case_ids_json TEXT NOT NULL,
+            ruling_text TEXT NOT NULL,
+            decision_source_json TEXT NOT NULL,
+            target_object TEXT NOT NULL,
+            allowed_operation TEXT NOT NULL,
+            valid_from TEXT NOT NULL,
+            valid_until TEXT NOT NULL,
+            max_uses INTEGER NOT NULL CHECK (max_uses > 0),
+            used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0 AND used_count <= max_uses),
+            revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+            revision_id TEXT,
+            review_digest TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, precedent_id)
+          );
+          INSERT INTO precedents_v2 (
+            precedent_id, project_id, case_ids_json, ruling_text, decision_source_json,
+            target_object, allowed_operation, valid_from, valid_until, max_uses,
+            used_count, revoked, revision_id, review_digest, created_at, updated_at
+          )
+          SELECT
+            precedent_id, project_id, case_ids_json, ruling_text, decision_source_json,
+            target_object, allowed_operation, valid_from, valid_until, max_uses,
+            used_count, revoked, revision_id, review_digest, created_at, updated_at
+          FROM precedents;
+
+          DROP TABLE apply_files;
+          DROP TABLE apply_operations;
+          DROP TABLE decisions;
+          DROP TABLE revision_files;
+          DROP TABLE revisions;
+          DROP TABLE proposals;
+          DROP TABLE case_events;
+          DROP TABLE cases;
+          DROP TABLE precedents;
+
+          ALTER TABLE proposals_v2 RENAME TO proposals;
+          ALTER TABLE revisions_v2 RENAME TO revisions;
+          ALTER TABLE revision_files_v2 RENAME TO revision_files;
+          ALTER TABLE decisions_v2 RENAME TO decisions;
+          ALTER TABLE apply_operations_v2 RENAME TO apply_operations;
+          ALTER TABLE apply_files_v2 RENAME TO apply_files;
+          ALTER TABLE cases_v2 RENAME TO cases;
+          ALTER TABLE case_events_v2 RENAME TO case_events;
+          ALTER TABLE precedents_v2 RENAME TO precedents;
+
+          ${V2_INDEXES_AND_SETTINGS_DDL}
+        `)
+
+        const fkViolations = this.db.prepare('PRAGMA foreign_key_check;').all()
+        if (fkViolations.length > 0) {
+          throw new Error(`Foreign key check failed during v1->v2 migration: ${JSON.stringify(fkViolations)}`)
+        }
+
+        this.db
+          .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schemaVersion', ?)")
+          .run(String(CURRENT_SCHEMA_VERSION))
+      })
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON;')
+    }
+  }
+
   inTransaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE;')
+    if (this.txDepth === 0) {
+      this.db.exec('BEGIN IMMEDIATE;')
+      this.txDepth = 1
+      try {
+        const result = fn()
+        this.db.exec('COMMIT;')
+        return result
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;')
+        } catch {
+          // Ignore rollback failure when connection already rolled back.
+        }
+        throw err
+      } finally {
+        this.txDepth = 0
+      }
+    }
+
+    const spName = `sdd_sp_${this.txDepth}`
+    this.txDepth += 1
+    this.db.exec(`SAVEPOINT ${spName};`)
     try {
       const result = fn()
-      this.db.exec('COMMIT;')
+      this.db.exec(`RELEASE SAVEPOINT ${spName};`)
       return result
     } catch (err) {
       try {
-        this.db.exec('ROLLBACK;')
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${spName};`)
+        this.db.exec(`RELEASE SAVEPOINT ${spName};`)
       } catch {
-        // Ignore rollback failure when connection already rolled back.
+        // Ignore savepoint cleanup error.
       }
       throw err
+    } finally {
+      this.txDepth -= 1
     }
   }
 
@@ -279,6 +627,7 @@ export class StateDatabase {
 
   close(): void {
     if (!this.closed) {
+      this.stmtCache.clear()
       this.db.close()
       this.closed = true
     }

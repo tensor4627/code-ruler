@@ -56,11 +56,11 @@ function validateLiveRootCaller(ctx: DshPluginContext, invocation: DshCommandInv
   if (!agent || typeof agent !== 'object' || typeof agent.id !== 'string' || !agent.id) {
     return { ok: false, code: 'AGENT_MISSING', message: 'Human confirmation requires a live root session agent.' }
   }
-  if (agent.session?.header?.origin === 'subagent') {
+  if (agent.session?.header?.origin === 'subagent' || Boolean(agent.session?.header?.parentSession)) {
     return {
       ok: false,
       code: 'DELEGATED_CALLER',
-      message: 'Subagent sessions are forbidden from authorizing specification decisions.',
+      message: 'Subagent or delegated child sessions are forbidden from authorizing specification decisions.',
     }
   }
   const agents = resolveHostService(ctx, 'agents')

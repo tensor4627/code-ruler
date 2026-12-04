@@ -8,23 +8,37 @@ export interface RenderReviewHtmlOptions {
   readonly baselineLabel?: string
 }
 
-export function escapeHtmlText(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;')
+const ESCAPE_RE = /[&<>'"]/g
+const ESCAPE_MAP: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
 }
 
-function renderDiffLineRow(line: DiffLineMapping): string {
-  const cls =
-    line.kind === 'add' ? 'line-add' : line.kind === 'del' ? 'line-del' : 'line-ctx'
+export function escapeHtmlText(text: string): string {
+  return text.replace(ESCAPE_RE, (ch) => ESCAPE_MAP[ch])
+}
+
+function escapeJsonScriptText(json: string): string {
+  return json
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029')
+}
+
+function appendDiffLineRow(out: string[], line: DiffLineMapping): void {
+  const cls = line.kind === 'add' ? 'line-add' : line.kind === 'del' ? 'line-del' : 'line-ctx'
   const sign = line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '
   const oldNo = line.oldLine !== null ? String(line.oldLine) : ''
   const newNo = line.newLine !== null ? String(line.newLine) : ''
   const noEol = line.hasNewline ? '' : '<span class="no-eol">\\ No newline at end of file</span>'
-  return `<tr class="diff-line ${cls}"><td class="ln">${oldNo}</td><td class="ln">${newNo}</td><td class="sig">${sign}</td><td class="code"><code>${escapeHtmlText(line.content)}</code>${noEol}</td></tr>`
+  out.push(
+    `<tr class="diff-line ${cls}"><td class="ln">${oldNo}</td><td class="ln">${newNo}</td><td class="sig">${sign}</td><td class="code"><code>${escapeHtmlText(line.content)}</code>${noEol}</td></tr>`,
+  )
 }
 
 export function renderReviewHtml(review: ReviewView, options?: RenderReviewHtmlOptions): string {
@@ -34,40 +48,58 @@ export function renderReviewHtml(review: ReviewView, options?: RenderReviewHtmlO
   const hostReturnCmd = `/sdd review return ${review.proposalId}@${review.revision} ${review.shortCode} <意见>`
   const hostRejectCmd = `/sdd review reject ${review.proposalId}@${review.revision} ${review.shortCode} <理由>`
 
-  const navItems = review.files
-    .map((f, idx) => {
-      const adds = f.hunks.reduce((s, h) => s + h.lines.filter((l) => l.kind === 'add').length, 0)
-      const dels = f.hunks.reduce((s, h) => s + h.lines.filter((l) => l.kind === 'del').length, 0)
-      return `<button type="button" class="nav-file" data-file-index="${idx}" title="${escapeHtmlText(f.path)}"><span class="op-badge op-${escapeHtmlText(f.op)}">${escapeHtmlText(f.op)}</span><span class="nav-path">${escapeHtmlText(f.path)}</span><span class="nav-stats">+${adds} -${dels}</span></button>`
-    })
-    .join('')
+  const navParts: string[] = []
+  const sectionParts: string[] = []
 
-  const fileSections = review.files
-    .map((f, idx) => {
-      const hunkHtml =
-        f.hunks.length === 0
-          ? `<div class="empty-file-note">${escapeHtmlText(f.diffPatch || '(no line hunks)')}</div>`
-          : f.hunks
-              .map((h, hIdx) => {
-                const hdr = `@@ -${h.oldStart},${h.oldCount} +${h.newStart},${h.newCount} @@`
-                const rows = h.lines.map(renderDiffLineRow).join('')
-                return `<details class="hunk" open data-hunk-anchor="${idx}-${hIdx}"><summary class="hunk-hdr">${escapeHtmlText(hdr)}</summary><table class="diff-table"><tbody>${rows}</tbody></table></details>`
-              })
-              .join('')
-      return `<section class="file-card" id="file-${idx}" data-file-section="${idx}"><header class="file-hdr"><span class="op-badge op-${escapeHtmlText(f.op)}">${escapeHtmlText(f.op)}</span><strong>${escapeHtmlText(f.path)}</strong><span class="sha-meta">before: <code>${escapeHtmlText(f.beforeSha?.slice(0, 12) ?? 'null')}</code> · after: <code>${escapeHtmlText(f.afterSha?.slice(0, 12) ?? 'null')}</code></span></header>${hunkHtml}</section>`
-    })
-    .join('')
+  for (let idx = 0; idx < review.files.length; idx += 1) {
+    const f = review.files[idx]
+    const escapedPath = escapeHtmlText(f.path)
+    const escapedOp = escapeHtmlText(f.op)
+    let adds = 0
+    let dels = 0
 
-  const embeddedMeta = JSON.stringify({
-    proposalId: review.proposalId,
-    revision: review.revision,
-    state: review.state,
-    shortCode: review.shortCode,
-    reviewDigest: review.reviewDigest,
-    projectId: review.projectId,
-    worktreeId: review.worktreeId,
-    fileCount: review.files.length,
-  }).replaceAll('<', '\\u003c')
+    if (f.hunks.length === 0) {
+      sectionParts.push(
+        `<section class="file-card" id="file-${idx}" data-file-section="${idx}"><header class="file-hdr"><span class="op-badge op-${escapedOp}">${escapedOp}</span><strong>${escapedPath}</strong><span class="sha-meta">before: <code>${escapeHtmlText(f.beforeSha?.slice(0, 12) ?? 'null')}</code> · after: <code>${escapeHtmlText(f.afterSha?.slice(0, 12) ?? 'null')}</code></span></header><div class="empty-file-note">${escapeHtmlText(f.diffPatch || '(no line hunks)')}</div></section>`,
+      )
+    } else {
+      const hunkParts: string[] = []
+      for (let hIdx = 0; hIdx < f.hunks.length; hIdx += 1) {
+        const h = f.hunks[hIdx]
+        const hdr = `@@ -${h.oldStart},${h.oldCount} +${h.newStart},${h.newCount} @@`
+        const rowParts: string[] = []
+        for (let lIdx = 0; lIdx < h.lines.length; lIdx += 1) {
+          const l = h.lines[lIdx]
+          if (l.kind === 'add') adds += 1
+          else if (l.kind === 'del') dels += 1
+          appendDiffLineRow(rowParts, l)
+        }
+        hunkParts.push(
+          `<details class="hunk" open data-hunk-anchor="${idx}-${hIdx}"><summary class="hunk-hdr">${escapeHtmlText(hdr)}</summary><table class="diff-table"><tbody>${rowParts.join('')}</tbody></table></details>`,
+        )
+      }
+      sectionParts.push(
+        `<section class="file-card" id="file-${idx}" data-file-section="${idx}"><header class="file-hdr"><span class="op-badge op-${escapedOp}">${escapedOp}</span><strong>${escapedPath}</strong><span class="sha-meta">before: <code>${escapeHtmlText(f.beforeSha?.slice(0, 12) ?? 'null')}</code> · after: <code>${escapeHtmlText(f.afterSha?.slice(0, 12) ?? 'null')}</code></span></header>${hunkParts.join('')}</section>`,
+      )
+    }
+
+    navParts.push(
+      `<button type="button" class="nav-file" data-file-index="${idx}" title="${escapedPath}"><span class="op-badge op-${escapedOp}">${escapedOp}</span><span class="nav-path">${escapedPath}</span><span class="nav-stats">+${adds} -${dels}</span></button>`,
+    )
+  }
+
+  const embeddedMeta = escapeJsonScriptText(
+    JSON.stringify({
+      proposalId: review.proposalId,
+      revision: review.revision,
+      state: review.state,
+      shortCode: review.shortCode,
+      reviewDigest: review.reviewDigest,
+      projectId: review.projectId,
+      worktreeId: review.worktreeId,
+      fileCount: review.files.length,
+    }),
+  )
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -135,10 +167,10 @@ export function renderReviewHtml(review: ReviewView, options?: RenderReviewHtmlO
 <main class="layout">
   <aside class="sidebar" aria-label="文件导航">
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px">变更文件 (${review.files.length})</div>
-    ${navItems}
+    ${navParts.join('')}
     <div class="kbd-hint">快捷键：<code>j</code>/<code>k</code> 切换文件 · <code>n</code>/<code>p</code> 切换变更块</div>
   </aside>
-  <section class="files-col">${fileSections}</section>
+  <section class="files-col">${sectionParts.join('')}</section>
 </main>
 <script type="application/json" id="sdd-review-meta">${embeddedMeta}</script>
 <script>
@@ -154,11 +186,40 @@ export function renderReviewHtml(review: ReviewView, options?: RenderReviewHtmlO
     navs.forEach((b, i) => b.classList.toggle('active', i === fileIdx));
     files[fileIdx].scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+  }
   navs.forEach((btn) => btn.addEventListener('click', () => selectFile(Number(btn.dataset.fileIndex))));
   document.querySelectorAll('[data-copy-target]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const el = document.getElementById(btn.dataset.copyTarget);
-      if (el && navigator.clipboard) { await navigator.clipboard.writeText(el.textContent || ''); btn.textContent = '已复制'; }
+      if (!el) return;
+      const text = el.textContent || '';
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          copied = fallbackCopy(text);
+        }
+      } else {
+        copied = fallbackCopy(text);
+      }
+      if (copied) btn.textContent = '已复制';
     });
   });
   document.addEventListener('keydown', (e) => {

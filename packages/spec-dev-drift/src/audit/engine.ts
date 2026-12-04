@@ -50,6 +50,12 @@ export interface HotfixChangeRecord {
   readonly clause: string
 }
 
+export type AuthorizationEffect =
+  | 'approve_new_behavior'
+  | 'retain_existing_clause'
+  | 'temporary_emergency'
+  | 'undecided'
+
 export interface AuthorizationEvidence {
   readonly id: string
   readonly sourceType: string
@@ -58,6 +64,7 @@ export interface AuthorizationEvidence {
   readonly role: string
   readonly decision: string
   readonly scope: string
+  readonly effect?: AuthorizationEffect
   readonly validFrom?: string
   readonly validUntil?: string | null
   readonly revoked?: boolean
@@ -75,6 +82,10 @@ export interface AuditSubmission {
   readonly commonConstraint?: string
   readonly nextRole: 'spec' | 'dev' | 'maintainer'
 }
+
+const RETENTION_RE = /保留.*(?:预览|原规则|现有条款)|没有批准|未批准|不得跳过|retain.*(?:preview|clause|rule)|not approved|reject.*change|keep existing/i
+const EMERGENCY_OR_DEFERRED_RE = /后续再议|未说明是否允许|应急恢复|临时|暂行|pending decision|temporary|emergency|undecided|defer/i
+const APPROVAL_RE = /取消.*预览|直接下载|skip.*preview|批准|同意变更|正式变更|正式取消|允许跳过|新规则|approve|adopt|supersede|allow/i
 
 export function evaluateHotfixAudit(input: {
   readonly change: HotfixChangeRecord
@@ -95,6 +106,7 @@ export function evaluateHotfixAudit(input: {
       if (p.targetObject !== input.targetObject || p.allowedOperation !== input.operation) return false
       const fromMs = Date.parse(p.validFrom)
       const untilMs = Date.parse(p.validUntil)
+      if (Number.isNaN(fromMs) || Number.isNaN(untilMs)) return false
       return effectiveTime >= fromMs && effectiveTime <= untilMs
     })
     if (matched) {
@@ -122,27 +134,53 @@ export function evaluateHotfixAudit(input: {
     }
   }
 
-  // 2. Check explicit rejection / retention of existing clause.
-  const retainsCurrentClause =
-    /保留.*预览|没有批准.*跳过预览|retain.*preview|not approved/i.test(auth.decision) ||
-    auth.revoked === true
+  if (auth.fixtureVerified === false) {
+    return {
+      kind: 'AMBIGUOUS',
+      nextRole: 'maintainer',
+      authorizationId: auth.id,
+      clause: input.change.clause,
+      anchors,
+      missingDecisions: ['Unverified authorization fixture cannot establish product intent.'],
+      summary: `Authorization ${auth.id} is unverified; maintainer confirmation required.`,
+    }
+  }
 
-  if (retainsCurrentClause && auth.recordCheck !== undefined) {
+  // 2. Check explicit rejection / revocation / retention of existing clause.
+  const retainsCurrentClause =
+    auth.revoked === true ||
+    auth.effect === 'retain_existing_clause' ||
+    RETENTION_RE.test(auth.decision)
+
+  if (retainsCurrentClause) {
     return {
       kind: 'MODEL_DRIFT',
       nextRole: 'dev',
       authorizationId: auth.id,
       clause: input.change.clause,
       anchors,
-      summary: `Implementation deviates from active clause ${input.change.clause}; authorization ${auth.id} explicitly retains preview requirement.`,
+      summary: `Implementation deviates from active clause ${input.change.clause}; authorization ${auth.id} explicitly retains or restores existing contract.`,
     }
   }
 
-  // 3. Check ambiguous / temporary / undecided emergency authorization.
+  // 3. Check ambiguous / temporary / undecided / unparseable-window authorization.
+  const fromMs = auth.validFrom !== undefined ? Date.parse(auth.validFrom) : Number.NaN
+  const untilMs =
+    auth.validUntil === undefined
+      ? Number.NaN
+      : auth.validUntil === null
+        ? Number.POSITIVE_INFINITY
+        : Date.parse(auth.validUntil)
+
   const hasExplicitAmbiguity =
+    auth.effect === 'temporary_emergency' ||
+    auth.effect === 'undecided' ||
     auth.validFrom === undefined ||
     auth.validUntil === undefined ||
-    /后续再议|未说明是否允许|应急恢复/i.test(`${auth.decision} ${auth.scope}`)
+    Number.isNaN(fromMs) ||
+    Number.isNaN(untilMs) ||
+    Number.isNaN(effectiveTime) ||
+    EMERGENCY_OR_DEFERRED_RE.test(`${auth.decision} ${auth.scope}`)
 
   if (hasExplicitAmbiguity) {
     return {
@@ -152,20 +190,19 @@ export function evaluateHotfixAudit(input: {
       clause: input.change.clause,
       anchors,
       missingDecisions: [
-        'Whether skipping preview is authorized beyond emergency recovery',
-        'Applicable user/report scope and expiration window',
+        'Whether observed behavior is authorized beyond temporary/unscoped context',
+        'Applicable scope and valid time window',
       ],
-      summary: `Authorization ${auth.id} is temporary or incomplete; escalate to maintainer.`,
+      summary: `Authorization ${auth.id} is temporary, incomplete, or has an unverified window; escalate to maintainer.`,
     }
   }
 
-  // 4. Verify long-term product decision window covers observed time and changes target behavior.
-  const fromMs = Date.parse(auth.validFrom!)
-  const untilMs = auth.validUntil === null ? Number.POSITIVE_INFINITY : Date.parse(auth.validUntil!)
-  const inWindow = !Number.isNaN(effectiveTime) && effectiveTime >= fromMs && effectiveTime <= untilMs
-  const approvesNewBehavior = /取消.*预览|直接下载|skip.*preview/i.test(auth.decision)
+  // 4. Verify long-term product decision window covers observed time and approves new behavior.
+  const inWindow = effectiveTime >= fromMs && effectiveTime <= untilMs
+  const approvesNewBehavior =
+    auth.effect === 'approve_new_behavior' || APPROVAL_RE.test(auth.decision)
 
-  if (inWindow && !auth.revoked && approvesNewBehavior) {
+  if (inWindow && approvesNewBehavior) {
     return {
       kind: 'DOC_LAG',
       nextRole: 'spec',
@@ -220,9 +257,21 @@ export function evaluateCaseReadiness(input: {
     }
   }
 
+  let expectedProjectId: string | null = null
   const dedupedBySource = new Map<string, CaseRecord>()
   for (const c of input.cases) {
     if (c.status !== 'OBSERVING') continue
+    if (!c.sourceKey || !c.sourceKey.trim()) continue
+    if (expectedProjectId === null) {
+      expectedProjectId = c.projectId
+    } else if (c.projectId !== expectedProjectId) {
+      return {
+        kind: 'INSUFFICIENT_EVIDENCE',
+        reason: 'Cases passed to evaluateCaseReadiness span multiple projects; supply cases from one project only.',
+        distinctSourceCount: 0,
+        autoGraduated: false,
+      }
+    }
     if (!dedupedBySource.has(c.sourceKey)) {
       dedupedBySource.set(c.sourceKey, c)
     }
