@@ -4,7 +4,16 @@ import { dirname, join } from 'node:path'
 import { computePathId } from '../core/digest.ts'
 import { ApplyService } from '../proposals/apply.ts'
 import { ProposalService } from '../proposals/service.ts'
+import { DRIFT_ALLOWED_TOOLS, evaluateDriftToolGuard } from '../roles/drift-guard.ts'
 import { resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
+import type {
+  DshAgentPresetsRegistry,
+  DshCommandInvocation,
+  DshPluginContext,
+  DshSkillRegistry,
+  DshToolsService,
+} from './dsh-types.ts'
+import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
 const ALLOWED_SUBCOMMANDS = new Set([
   'selftest',
@@ -12,10 +21,14 @@ const ALLOWED_SUBCOMMANDS = new Set([
   'crash-after-file',
   'recover',
   'status',
+  'auth-demo',
+  'auth-demo-stale',
+  'drift-audit-probe',
 ])
 
 export class M0DiagnosticsController {
   private readonly dataDir: string
+  private readonly approval = new TrustedApprovalAdapter()
   private storage: StateDatabase | null = null
 
   constructor(dataDir: string = resolveDefaultDataDir()) {
@@ -36,12 +49,15 @@ export class M0DiagnosticsController {
     }
   }
 
-  handleRawInput(rawInput: string): { readonly kind: 'success' | 'error'; readonly text: string } {
-    const trimmed = rawInput.trim()
+  async handleInvocation(
+    ctx: DshPluginContext,
+    invocation: DshCommandInvocation,
+  ): Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> {
+    const trimmed = invocation.rawInput.trim()
     if (!ALLOWED_SUBCOMMANDS.has(trimmed)) {
       return {
         kind: 'error',
-        text: 'Invalid /sdd-m0-store subcommand. Allowed: selftest, crash-after-decision, crash-after-file, recover, status.',
+        text: 'Invalid /sdd-m0-store subcommand. Allowed: selftest, crash-after-decision, crash-after-file, recover, status, auth-demo, auth-demo-stale, drift-audit-probe.',
       }
     }
 
@@ -60,6 +76,15 @@ export class M0DiagnosticsController {
       if (trimmed === 'recover') {
         return { kind: 'success', text: JSON.stringify(this.runRecover()) }
       }
+      if (trimmed === 'auth-demo') {
+        return await this.runAuthDemo(ctx, invocation)
+      }
+      if (trimmed === 'auth-demo-stale') {
+        return await this.runAuthDemoStale(ctx, invocation)
+      }
+      if (trimmed === 'drift-audit-probe') {
+        return await this.runDriftAuditProbe(ctx)
+      }
       return { kind: 'success', text: JSON.stringify(this.runStatus()) }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -77,6 +102,225 @@ export class M0DiagnosticsController {
       writeFileSync(target, content, 'utf8')
     }
     return repoDir
+  }
+
+  private ensureAuthDemoPendingProposal(): { readonly repoDir: string; readonly proposalId: string; readonly revision: number; readonly digest: string } {
+    const db = this.getStorage()
+    const proposals = new ProposalService(db)
+    const repoDir = join(this.dataDir, 'm0-lab', 'repo-auth')
+    mkdirSync(join(repoDir, 'docs'), { recursive: true })
+
+    const existing = proposals.listProposals({ projectRoot: repoDir, worktreeRoot: repoDir })
+    const open = existing.find((p) => p.state === 'pending_review')
+    if (open) {
+      return {
+        repoDir,
+        proposalId: open.proposalId,
+        revision: open.currentRevision,
+        digest: open.reviewDigest,
+      }
+    }
+
+    this.setupSyntheticRepo('repo-auth', {
+      'docs/spec.md': '# Auth Spec\nBaseline rule\n',
+      'docs/guide.md': '# Auth Guide\nBaseline guide\n',
+    })
+    const proposalId = `M0-AUTH-${randomUUID().slice(0, 6)}`
+    const created = proposals.createProposal({
+      projectRoot: repoDir,
+      worktreeRoot: repoDir,
+      proposalId,
+      title: 'M0-4 Trusted Human Approval Demo',
+      rationale: 'Verify host approval card binds commandId and full digest.',
+      evidenceVersion: 'm0-auth-v1',
+      changes: [
+        { path: 'docs/spec.md', afterText: '# Auth Spec\nApproved by trusted human card\n' },
+        { path: 'docs/guide.md', afterText: '# Auth Guide\nUpdated after confirmation\n' },
+      ],
+    })
+    if (!created.ok) throw new Error(created.message)
+    return {
+      repoDir,
+      proposalId,
+      revision: created.review.revision,
+      digest: created.review.reviewDigest,
+    }
+  }
+
+  private async runAuthDemo(
+    ctx: DshPluginContext,
+    invocation: DshCommandInvocation,
+  ): Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> {
+    const db = this.getStorage()
+    const proposals = new ProposalService(db)
+    const apply = new ApplyService(db)
+    const target = this.ensureAuthDemoPendingProposal()
+    const outcome = await this.approval.requestAndDecide({
+      ctx,
+      invocation,
+      proposals,
+      apply,
+      binding: { projectRoot: target.repoDir, worktreeRoot: target.repoDir },
+      proposalId: target.proposalId,
+      revision: target.revision,
+      digestOrPrefix: target.digest,
+      decision: 'approve',
+      comment: 'M0-4 host confirmation demo',
+    })
+    const postReview = proposals.getReview({
+      projectRoot: target.repoDir,
+      worktreeRoot: target.repoDir,
+      proposalId: target.proposalId,
+      revision: target.revision,
+    })
+    return {
+      kind: outcome.ok ? 'success' : 'error',
+      text: JSON.stringify({
+        subcommand: 'auth-demo',
+        proposalId: target.proposalId,
+        revision: target.revision,
+        outcome,
+        postState: postReview?.state ?? null,
+        specContent: readFileSync(join(target.repoDir, 'docs/spec.md'), 'utf8').trimEnd(),
+      }),
+    }
+  }
+
+  private async runAuthDemoStale(
+    ctx: DshPluginContext,
+    invocation: DshCommandInvocation,
+  ): Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> {
+    const db = this.getStorage()
+    const proposals = new ProposalService(db)
+    const apply = new ApplyService(db)
+    const repoDir = join(this.dataDir, 'm0-lab', 'repo-auth')
+    const list = proposals.listProposals({ projectRoot: repoDir, worktreeRoot: repoDir })
+    let staleTarget = list.find((p) => p.state !== 'pending_review')
+
+    if (!staleTarget) {
+      const staleRepo = this.setupSyntheticRepo('repo-auth-stale', {
+        'docs/spec.md': '# Stale Spec\nBaseline\n',
+      })
+      const propId = `M0-STALE-${randomUUID().slice(0, 6)}`
+      const created = proposals.createProposal({
+        projectRoot: staleRepo,
+        worktreeRoot: staleRepo,
+        proposalId: propId,
+        title: 'Stale revision probe',
+        rationale: 'Already decided revision must reject re-approval',
+        evidenceVersion: 'm0-stale-v1',
+        changes: [{ path: 'docs/spec.md', afterText: '# Stale Spec\nRejected\n' }],
+      })
+      if (!created.ok) throw new Error(created.message)
+      proposals.decide({
+        projectRoot: staleRepo,
+        worktreeRoot: staleRepo,
+        proposalId: propId,
+        revision: 1,
+        digest: created.review.reviewDigest,
+        decision: 'reject',
+        source: { kind: 'm0-stale-setup' },
+        opId: `op-stale-setup-${randomUUID().slice(0, 8)}`,
+      })
+      const outcome = await this.approval.requestAndDecide({
+        ctx,
+        invocation,
+        proposals,
+        apply,
+        binding: { projectRoot: staleRepo, worktreeRoot: staleRepo },
+        proposalId: propId,
+        revision: 1,
+        digestOrPrefix: created.review.reviewDigest,
+        decision: 'approve',
+      })
+      return {
+        kind: outcome.ok ? 'error' : 'success',
+        text: JSON.stringify({ subcommand: 'auth-demo-stale', proposalId: propId, rejected: !outcome.ok, outcome }),
+      }
+    }
+
+    const outcome = await this.approval.requestAndDecide({
+      ctx,
+      invocation,
+      proposals,
+      apply,
+      binding: { projectRoot: repoDir, worktreeRoot: repoDir },
+      proposalId: staleTarget.proposalId,
+      revision: staleTarget.currentRevision,
+      digestOrPrefix: staleTarget.reviewDigest,
+      decision: 'approve',
+    })
+    return {
+      kind: outcome.ok ? 'error' : 'success',
+      text: JSON.stringify({
+        subcommand: 'auth-demo-stale',
+        proposalId: staleTarget.proposalId,
+        rejected: !outcome.ok,
+        outcome,
+      }),
+    }
+  }
+
+  private async runDriftAuditProbe(
+    ctx: DshPluginContext,
+  ): Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> {
+    const skills = ctx.get?.<DshSkillRegistry>('skills') ?? ctx.skills
+    const agentPresets = ctx.get?.<DshAgentPresetsRegistry>('agentPresets') ?? ctx.agentPresets
+    const tools = ctx.get?.<DshToolsService>('tools') ?? ctx.tools
+
+    const skillNames = skills?.list
+      ? (await skills.list()).skills.map((s) => s.name).filter((n) => n.startsWith('sdd-'))
+      : []
+
+    let driftPresetStatus: { id: string; broken?: string } | null = null
+    let compositions: ReadonlyArray<{ id: string; modules: readonly unknown[]; leakedServices: readonly unknown[] }> = []
+    if (agentPresets) {
+      driftPresetStatus = await agentPresets.resolve('sdd-drift-readonly')
+      if (agentPresets.inspectCompositions) {
+        compositions = agentPresets.inspectCompositions().filter((c) => c.id === 'sdd-drift-readonly')
+      }
+    }
+
+    const hostToolNames = tools?.schemas ? tools.schemas().map((s) => s.name) : []
+    const forbiddenDecisionToolExposed =
+      hostToolNames.includes('sdd_decide') || hostToolNames.includes('sdd_apply')
+
+    const negativeWriteAttempts = ['write', 'edit', 'apply_patch', 'bash', 'pwsh', 'subagent', 'sdd_propose'].map(
+      (toolName) => {
+        const denial = evaluateDriftToolGuard({
+          callId: `probe-${toolName}`,
+          name: toolName,
+          arguments: {},
+          signal: new AbortController().signal,
+        })
+        return {
+          tool: toolName,
+          blocked: denial !== undefined,
+          code: denial?.info?.code ?? null,
+        }
+      },
+    )
+
+    return {
+      kind:
+        skillNames.length === 3 &&
+        driftPresetStatus !== null &&
+        driftPresetStatus.broken === undefined &&
+        !forbiddenDecisionToolExposed &&
+        negativeWriteAttempts.every((a) => a.blocked)
+          ? 'success'
+          : 'error',
+      text: JSON.stringify({
+        subcommand: 'drift-audit-probe',
+        skillNames,
+        driftPresetStatus,
+        compositionCount: compositions.length,
+        driftAllowedTools: [...DRIFT_ALLOWED_TOOLS],
+        hostSddTools: hostToolNames.filter((n) => n.startsWith('sdd_')),
+        forbiddenDecisionToolExposed,
+        negativeWriteAttempts,
+      }),
+    }
   }
 
   private runSelftest(): Record<string, unknown> {
@@ -145,7 +389,6 @@ export class M0DiagnosticsController {
     const applied = apply.applyApproved(dec1.decisionId)
     if (!applied.ok) throw new Error(applied.message)
 
-    // Close and reopen the database to verify durable persistence across handle close.
     this.close()
     const reopened = new ProposalService(this.getStorage())
     const afterReopen = reopened.getReview({
@@ -295,13 +538,14 @@ export class M0DiagnosticsController {
       )
       .all()
 
-    // Also include disk content check for m0-lab repos if present.
     const labFiles: Record<string, string | null> = {}
     for (const [label, rel] of [
       ['crashDecFirst', 'm0-lab/repo-crash-decision/docs/first.md'],
       ['crashDecSecond', 'm0-lab/repo-crash-decision/docs/second.md'],
       ['crashFileFirst', 'm0-lab/repo-crash-file/docs/first.md'],
       ['crashFileSecond', 'm0-lab/repo-crash-file/docs/second.md'],
+      ['authSpec', 'm0-lab/repo-auth/docs/spec.md'],
+      ['authGuide', 'm0-lab/repo-auth/docs/guide.md'],
     ]) {
       try {
         labFiles[label] = readFileSync(join(this.dataDir, rel), 'utf8').trimEnd()

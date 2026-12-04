@@ -1,6 +1,7 @@
 /**
  * Local structural TypeScript contracts mirroring DSH 0.2.2-rc.3 host APIs
- * (derived from handoff/references/dsh/contracts/*.d.ts) without runtime deps.
+ * (derived from handoff/references/dsh/contracts/*.d.ts and upstream rc.3 source)
+ * with zero external runtime dependencies.
  */
 
 export interface DshCommandResult {
@@ -8,6 +9,30 @@ export interface DshCommandResult {
   readonly text?: string
   readonly recordInput?: boolean
   readonly sourceEventSeq?: number
+}
+
+export interface DshAgentSessionHeader {
+  readonly id: string
+  readonly cwd?: string
+  readonly origin?: string
+  readonly parentSession?: string
+  readonly agentPreset?: string
+}
+
+export interface DshAgentSession {
+  readonly id: string
+  readonly header: DshAgentSessionHeader
+}
+
+export interface DshAgentLike {
+  readonly id: string
+  readonly session?: DshAgentSession
+  readonly options?: {
+    readonly provider?: string
+    readonly model?: string
+    readonly reasoningEffort?: string
+  }
+  readonly ctx?: DshPluginContext
 }
 
 export interface DshCommandInvocation {
@@ -32,10 +57,169 @@ export interface DshCommandDefinition {
 
 export interface DshCommandsService {
   register(definition: DshCommandDefinition): () => void
+  list?(agent: unknown): ReadonlyArray<{ readonly name: string; readonly description: string }>
+}
+
+export interface DshSkillInvocationPolicy {
+  readonly modelInvocable: boolean
+  readonly userInvocable: boolean
+}
+
+export interface DshSkillResourceBase {
+  readonly kind: 'directory'
+  readonly path: string
+}
+
+export interface DshSkillCandidate {
+  readonly name: string
+  readonly description: string
+  readonly invocation: DshSkillInvocationPolicy
+  readonly provider: string
+  readonly source: 'bundled' | 'project' | 'user' | 'runtime' | string
+  readonly resourceBase?: DshSkillResourceBase
+  readonly rank: number
+  readonly locator?: URL | string
+}
+
+export interface DshSkillDefinition {
+  readonly name: string
+  readonly description: string
+  readonly invocation: DshSkillInvocationPolicy
+  readonly provider: string
+  readonly source: string
+  readonly resourceBase?: DshSkillResourceBase
+  readonly content: string
+}
+
+export interface DshSkillProvider {
+  readonly name: string
+  list(scope?: unknown): Promise<readonly DshSkillCandidate[]>
+  get(candidate: DshSkillCandidate): Promise<DshSkillDefinition>
+}
+
+export interface DshSkillRegistry {
+  registerProvider(factory: () => DshSkillProvider): () => void
+  list?(scope?: unknown): Promise<{
+    readonly skills: readonly DshSkillCandidate[]
+    readonly incomplete?: boolean
+  }>
+}
+
+export interface DshToolOutputDefinition {
+  readonly schema: Record<string, unknown>
+  readonly render: (args: unknown, value: unknown) => Array<{ readonly type: 'text'; readonly text: string }>
+}
+
+export interface DshToolExecution {
+  readonly callId: string
+  readonly name: string
+  readonly arguments: unknown
+  readonly agent?: unknown
+  readonly signal: AbortSignal
+}
+
+export interface DshToolDefinition {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly output: DshToolOutputDefinition
+  readonly execute: (args: unknown, exec: DshToolExecution) => Promise<unknown>
+  readonly isConcurrencySafe?: (args: unknown) => boolean
+}
+
+export interface DshToolGuardDenial {
+  readonly reason: string
+  readonly info?: {
+    readonly name: string
+    readonly code: string
+    readonly reason?: string
+  }
+}
+
+export type DshToolGuard = (execution: Readonly<DshToolExecution>) => string | DshToolGuardDenial | undefined
+
+export interface DshToolsService {
+  register(definition: DshToolDefinition): () => void
+  guard(guard: DshToolGuard): () => void
+  restrict?(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void
+  schemas?(scope?: unknown): ReadonlyArray<{ readonly name: string; readonly description?: string }>
+  definitions?(scope?: unknown): ReadonlyArray<DshToolDefinition>
+  checkGuards?(exec: DshToolExecution): DshToolGuardDenial | undefined
+}
+
+export interface DshUserQuestionOption {
+  readonly label: string
+  readonly description?: string
+}
+
+export interface DshUserQuestionApprovalIntent {
+  readonly kind: 'approval'
+  readonly approve: string
+  readonly reject: string
+  readonly always?: string
+  readonly subject?: { readonly name: string; readonly icon?: string }
+}
+
+export interface DshUserQuestionItem {
+  readonly id: string
+  readonly question: string
+  readonly detail?: string
+  readonly header?: string
+  readonly options?: readonly DshUserQuestionOption[]
+  readonly multiSelect?: boolean
+  readonly intent?: DshUserQuestionApprovalIntent
+}
+
+export interface DshUserQuestionAnswer {
+  readonly answers: ReadonlyArray<{
+    readonly id: string
+    readonly selected: readonly string[]
+    readonly custom?: string
+  }>
+}
+
+export interface DshUserQuestionsService {
+  ask(request: {
+    readonly questions: readonly DshUserQuestionItem[]
+    readonly agent?: unknown
+    readonly signal?: AbortSignal
+  }): Promise<DshUserQuestionAnswer>
+}
+
+export interface DshWorkingDirectoryService {
+  get(session: DshAgentSession): string
+}
+
+export interface DshAgentsRegistry {
+  get(id: string): DshAgentLike | undefined
+}
+
+export interface DshAgentPresetsRegistry {
+  list(): Promise<ReadonlyArray<{
+    readonly id: string
+    readonly name?: string
+    readonly description?: string
+    readonly order?: number
+    readonly broken?: string
+  }>>
+  resolve(id?: string): Promise<{ readonly id: string; readonly broken?: string }>
+  inspectCompositions?(ctx?: unknown): ReadonlyArray<{
+    readonly id: string
+    readonly modules: readonly unknown[]
+    readonly leakedServices: readonly unknown[]
+  }>
 }
 
 export interface DshPluginContext {
   readonly commands: DshCommandsService
-  readonly effect?: (callback: () => void | (() => void)) => void
+  readonly skills?: DshSkillRegistry
+  readonly tools?: DshToolsService
+  readonly userQuestions?: DshUserQuestionsService
+  readonly workingDirectory?: DshWorkingDirectoryService
+  readonly agents?: DshAgentsRegistry
+  readonly agentPresets?: DshAgentPresetsRegistry
+  readonly inject?: (deps: readonly string[], callback: (ctx: DshPluginContext) => void | (() => void)) => void
+  readonly get?: <T = unknown>(serviceName: string) => T | undefined
+  readonly effect?: (callback: () => void | (() => void), label?: string) => void | (() => void)
   readonly on?: (event: string, listener: () => void) => () => void
 }

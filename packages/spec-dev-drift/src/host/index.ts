@@ -1,16 +1,34 @@
+import { createBundledSkillProvider } from '../roles/skill-provider.ts'
+import { resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
+import { registerSddCommand } from './commands.ts'
 import type { DshPluginContext } from './dsh-types.ts'
 import { M0DiagnosticsController } from './m0-diagnostics.ts'
+import { registerSddTools } from './tools.ts'
+import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
 export const name = 'spec-dev-drift-host'
 export const inject = ['commands'] as const
 
 export function apply(ctx: DshPluginContext): void {
+  let storage: StateDatabase | null = null
   let diagnostics: M0DiagnosticsController | null = null
+  const approval = new TrustedApprovalAdapter()
+
+  const getStorage = (): StateDatabase => {
+    if (!storage) {
+      storage = new StateDatabase(resolveDefaultDataDir())
+    }
+    return storage
+  }
 
   const cleanup = (): void => {
     if (diagnostics) {
       diagnostics.close()
       diagnostics = null
+    }
+    if (storage) {
+      storage.close()
+      storage = null
     }
   }
 
@@ -20,16 +38,38 @@ export function apply(ctx: DshPluginContext): void {
     ctx.on('dispose', cleanup)
   }
 
+  // 1. Register human-facing /sdd command
+  registerSddCommand(ctx, getStorage, approval)
+
+  // 2. Register bundled role skills (sdd-spec, sdd-dev, sdd-drift) when skills registry is mounted
+  if (ctx.skills) {
+    ctx.skills.registerProvider(createBundledSkillProvider)
+  } else if (typeof ctx.inject === 'function') {
+    ctx.inject(['skills'], (skillCtx) => {
+      return skillCtx.skills?.registerProvider(createBundledSkillProvider)
+    })
+  }
+
+  // 3. Register non-authorizing model tools when tools service is mounted
+  if (ctx.tools) {
+    registerSddTools(ctx, getStorage)
+  } else if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], (toolCtx) => {
+      return registerSddTools(toolCtx, getStorage)
+    })
+  }
+
+  // 4. Gate M0 diagnostics command behind explicit environment flag
   if (process.env.SDD_M0_DIAGNOSTICS === '1') {
     ctx.commands.register({
       name: 'sdd-m0-store',
-      description: 'M0 持久化与恢复诊断（仅在 SDD_M0_DIAGNOSTICS=1 时启用）。',
-      input: { hint: 'selftest | crash-after-decision | crash-after-file | recover | status' },
-      handler: ({ rawInput }) => {
+      description: 'M0 持久化、可信确认与只读审计诊断（仅在 SDD_M0_DIAGNOSTICS=1 时启用）。',
+      input: { hint: 'selftest | crash-after-decision | crash-after-file | recover | status | auth-demo | auth-demo-stale | drift-audit-probe' },
+      handler: (invocation) => {
         if (!diagnostics) {
           diagnostics = new M0DiagnosticsController()
         }
-        return diagnostics.handleRawInput(rawInput)
+        return diagnostics.handleInvocation(ctx, invocation)
       },
     })
   }

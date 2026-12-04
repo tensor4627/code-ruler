@@ -7,10 +7,12 @@
   "type": "module",
   "main": "./dist/host/index.js",
   "exports": {
-    ".": "./dist/host/index.js"
+    ".": "./dist/host/index.js",
+    "./drift-guard": "./dist/roles/drift-guard.js"
   },
   "files": [
     "dist",
+    "skills",
     "cordis.patch.yml",
     "README.md"
   ],

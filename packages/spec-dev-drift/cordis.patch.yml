@@ -2,3 +2,31 @@
     - id: spec-dev-drift-host
       name: spec-dev-drift
       inject: [commands]
+    - id: preset-sdd-drift
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: sdd-drift-readonly
+        name: Drift Readonly Auditor
+        description: Independent read-only specification and implementation auditor for spec-dev-drift.
+        order: 90
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are Drift, an independent read-only auditor for {{model}}.
+                Verify code, specifications, tests, and authorization records strictly from evidence.
+          - id: tool-fs-readonly
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: sdd-drift-guard
+            name: spec-dev-drift/drift-guard
