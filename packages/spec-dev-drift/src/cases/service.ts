@@ -255,6 +255,69 @@ export class CaseService {
       })
   }
 
+  recordPrecedentUse(
+    projectRoot: string,
+    precedentId: string,
+  ):
+    | { readonly ok: true; readonly precedent: PrecedentRecord }
+    | { readonly ok: false; readonly kind: 'not_found' | 'revoked' | 'exhausted'; readonly message: string } {
+    const projectId = computePathId(projectRoot)
+    const now = new Date().toISOString()
+
+    return this.storage.inTransaction(() => {
+      const existing = this.getPrecedentById(projectId, precedentId)
+      if (!existing) {
+        return { ok: false, kind: 'not_found', message: `Precedent ${precedentId} not found.` }
+      }
+      if (existing.revoked) {
+        return { ok: false, kind: 'revoked', message: `Precedent ${precedentId} has been revoked.` }
+      }
+      if (existing.usedCount >= existing.maxUses) {
+        return {
+          ok: false,
+          kind: 'exhausted',
+          message: `Precedent ${precedentId} has reached maxUses (${existing.maxUses}).`,
+        }
+      }
+
+      const updated = this.storage.db
+        .prepare(
+          `UPDATE precedents SET used_count = used_count + 1, updated_at = ?
+           WHERE project_id = ? AND precedent_id = ? AND revoked = 0 AND used_count < max_uses`,
+        )
+        .run(now, projectId, precedentId)
+
+      if (updated.changes !== 1) {
+        return { ok: false, kind: 'exhausted', message: `Precedent ${precedentId} could not be consumed.` }
+      }
+
+      return { ok: true, precedent: this.getPrecedentById(projectId, precedentId)! }
+    })
+  }
+
+  revokePrecedent(
+    projectRoot: string,
+    precedentId: string,
+  ): { readonly ok: true; readonly precedent: PrecedentRecord } | { readonly ok: false; readonly kind: 'not_found'; readonly message: string } {
+    const projectId = computePathId(projectRoot)
+    const now = new Date().toISOString()
+
+    return this.storage.inTransaction(() => {
+      const updated = this.storage.db
+        .prepare(
+          `UPDATE precedents SET revoked = 1, updated_at = ?
+           WHERE project_id = ? AND precedent_id = ?`,
+        )
+        .run(now, projectId, precedentId)
+
+      if (updated.changes !== 1) {
+        return { ok: false, kind: 'not_found', message: `Precedent ${precedentId} not found.` }
+      }
+
+      return { ok: true, precedent: this.getPrecedentById(projectId, precedentId)! }
+    })
+  }
+
   markGraduated(args: {
     readonly projectRoot: string
     readonly caseIds: readonly string[]

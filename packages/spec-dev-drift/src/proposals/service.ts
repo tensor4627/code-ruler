@@ -71,6 +71,19 @@ export interface StoredDecisionView {
   readonly decidedAt: string
 }
 
+export interface ReviewApplyFileView {
+  readonly path: string
+  readonly status: string
+  readonly detail: string | null
+}
+
+export interface ReviewApplyOperationView {
+  readonly applyOpId: string
+  readonly status: string
+  readonly errorMessage: string | null
+  readonly files: readonly ReviewApplyFileView[]
+}
+
 export interface ReviewView {
   readonly proposalId: string
   readonly revisionId: string
@@ -88,6 +101,7 @@ export interface ReviewView {
   readonly files: readonly ReviewFileView[]
   readonly combinedPatch: string
   readonly decision: StoredDecisionView | null
+  readonly applyOperation: ReviewApplyOperationView | null
 }
 
 export type ProposalWriteResult =
@@ -112,7 +126,7 @@ export type DecideResult =
     }
   | {
       readonly ok: false
-      readonly kind: 'invalid_input' | 'not_found' | 'stale' | 'already_decided' | 'digest_mismatch'
+      readonly kind: 'invalid_input' | 'not_found' | 'stale' | 'already_decided' | 'digest_mismatch' | 'op_id_conflict'
       readonly message: string
       readonly currentState?: RevisionState
       readonly expectedDigest?: string
@@ -601,6 +615,36 @@ export class ProposalService {
         }
       | undefined
 
+    let applyOperation: ReviewApplyOperationView | null = null
+    if (decRow) {
+      const appRow = this.storage.db
+        .prepare(
+          `SELECT apply_op_id, status, error_message
+           FROM apply_operations WHERE decision_id = ?`,
+        )
+        .get(decRow.decision_id) as
+        | { apply_op_id: string; status: string; error_message: string | null }
+        | undefined
+      if (appRow) {
+        const appFiles = this.storage.db
+          .prepare(
+            `SELECT path, status, detail
+             FROM apply_files WHERE apply_op_id = ? ORDER BY id ASC`,
+          )
+          .all(appRow.apply_op_id) as Array<{ path: string; status: string; detail: string | null }>
+        applyOperation = {
+          applyOpId: appRow.apply_op_id,
+          status: appRow.status,
+          errorMessage: appRow.error_message,
+          files: appFiles.map((af) => ({
+            path: af.path,
+            status: af.status,
+            detail: af.detail,
+          })),
+        }
+      }
+    }
+
     return {
       proposalId: proposal.proposal_id,
       revisionId: rev.revision_id,
@@ -627,6 +671,7 @@ export class ProposalService {
             decidedAt: decRow.decided_at,
           }
         : null,
+      applyOperation,
     }
   }
 
@@ -737,10 +782,11 @@ export class ProposalService {
     const now = new Date().toISOString()
 
     return this.storage.inTransaction<DecideResult>(() => {
-      // 1. Idempotency check by opId.
+      // 1. Idempotency check by opId (must match all 6 binding fields).
       const existingByOp = this.storage.db
         .prepare(
-          `SELECT d.decision_id, d.proposal_id, d.revision_id, d.revision, d.review_digest, r.state
+          `SELECT d.decision_id, d.project_id, d.worktree_id, d.proposal_id, d.revision_id,
+                  d.revision, d.review_digest, d.decision, r.state
            FROM decisions d
            JOIN revisions r ON r.revision_id = d.revision_id
            WHERE d.op_id = ?`,
@@ -748,15 +794,34 @@ export class ProposalService {
         .get(input.opId) as
         | {
             decision_id: string
+            project_id: string
+            worktree_id: string
             proposal_id: string
             revision_id: string
             revision: number
             review_digest: string
+            decision: DecisionChoice
             state: RevisionState
           }
         | undefined
 
       if (existingByOp) {
+        const sameBinding =
+          existingByOp.project_id === projectId &&
+          existingByOp.worktree_id === worktreeId &&
+          existingByOp.proposal_id === input.proposalId &&
+          existingByOp.revision === input.revision &&
+          existingByOp.review_digest === input.digest &&
+          existingByOp.decision === input.decision
+
+        if (!sameBinding) {
+          return {
+            ok: false,
+            kind: 'op_id_conflict',
+            message: `opId '${input.opId}' was already used with a different proposal, project/worktree, revision, digest, or decision.`,
+          }
+        }
+
         return {
           ok: true,
           idempotent: true,

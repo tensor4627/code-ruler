@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -71,8 +71,7 @@ export class StateDatabase {
     }
 
     if (existedBefore && existingVersion > 0 && existingVersion < CURRENT_SCHEMA_VERSION) {
-      const backupPath = `${this.dbPath}.bak-${Date.now()}`
-      copyFileSync(this.dbPath, backupPath)
+      this.backup(`pre-migrate-v${existingVersion}-${Date.now()}`)
     }
 
     this.inTransaction(() => {
@@ -270,7 +269,11 @@ export class StateDatabase {
   backup(tag = String(Date.now())): string {
     const dest = `${this.dbPath}.bak-${tag}`
     mkdirSync(dirname(dest), { recursive: true })
-    copyFileSync(this.dbPath, dest)
+    if (existsSync(dest)) {
+      rmSync(dest, { force: true })
+    }
+    const escaped = dest.replaceAll("'", "''")
+    this.db.exec(`VACUUM INTO '${escaped}';`)
     return dest
   }
 

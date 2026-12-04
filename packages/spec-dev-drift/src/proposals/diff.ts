@@ -252,12 +252,19 @@ export function createUnifiedDiff(
 
   if (changeIndices.length === 0) {
     // Empty file creation (null -> '') or deletion ('' -> null) still changes existence.
+    const metaLines: string[] = [`diff --git a/${path} b/${path}`]
+    if (beforeText === null && afterText === '') {
+      metaLines.push('new file mode 100644')
+    } else if (beforeText === '' && afterText === null) {
+      metaLines.push('deleted file mode 100644')
+    }
+    metaLines.push(`--- ${headerFrom}`, `+++ ${headerTo}`)
     return {
       path,
       headerFrom,
       headerTo,
       hunks: [],
-      patch: `--- ${headerFrom}\n+++ ${headerTo}\n`,
+      patch: metaLines.join('\n') + '\n',
     }
   }
 

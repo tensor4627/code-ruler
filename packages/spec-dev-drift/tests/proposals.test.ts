@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { computePathId } from '../src/core/digest.ts'
 import { ApplyService, renameWithRetry } from '../src/proposals/apply.ts'
 import { ProposalService } from '../src/proposals/service.ts'
 import { StateDatabase } from '../src/storage/db.ts'
@@ -50,8 +52,23 @@ test('dirty worktree preserved, unrelated edits allowed, baseline change blocks 
     })
     assert.equal(dec.ok, true)
 
-    // Duplicate opId is idempotent
+    // Duplicate opId with identical binding is idempotent
     const decDup = proposals.decide({
+      projectRoot: wt,
+      worktreeRoot: wt,
+      proposalId: 'SP-01',
+      revision: 1,
+      digest: created.review.reviewDigest,
+      decision: 'approve',
+      source: { actor: 'maintainer', channel: 'test' },
+      opId: 'op-1',
+    })
+    assert.equal(decDup.ok, true)
+    assert.equal(decDup.idempotent, true)
+    assert.equal(decDup.decisionId, dec.decisionId)
+
+    // Duplicate opId with altered decision or proposal returns op_id_conflict
+    const decConflictOp = proposals.decide({
       projectRoot: wt,
       worktreeRoot: wt,
       proposalId: 'SP-01',
@@ -61,12 +78,28 @@ test('dirty worktree preserved, unrelated edits allowed, baseline change blocks 
       source: { actor: 'maintainer', channel: 'test' },
       opId: 'op-1',
     })
-    assert.equal(decDup.ok, true)
-    assert.equal(decDup.idempotent, true)
-    assert.equal(decDup.decisionId, dec.decisionId)
+    assert.equal(decConflictOp.ok, false)
+    assert.equal(decConflictOp.kind, 'op_id_conflict')
 
     const applied = apply.applyApproved(dec.decisionId)
     assert.equal(applied.ok, true)
+    const afterApplyView = proposals.getReview({
+      projectRoot: wt,
+      worktreeRoot: wt,
+      proposalId: 'SP-01',
+      revision: 1,
+    })
+    assert.equal(afterApplyView?.applyOperation?.status, 'applied')
+    assert.equal(afterApplyView?.applyOperation?.files[0]?.status, 'done')
+
+    // Live WAL VACUUM INTO backup captures committed data before closing primary DB
+    const backupFile = db.backup('live-wal')
+    const backupDb = new DatabaseSync(backupFile, { readOnly: true })
+    const backupRev = backupDb
+      .prepare("SELECT state FROM revisions WHERE proposal_id = 'SP-01' AND revision = 1")
+      .get() as { state: string } | undefined
+    backupDb.close()
+    assert.equal(backupRev?.state, 'applied')
     assert.equal(
       readFileSync(join(wt, 'docs/product.md'), 'utf8'),
       '# Product\nUser dirty uncommitted line\nRequire confirm.\n',
@@ -224,6 +257,39 @@ test('stale revisions cannot be approved, short codes enforce >=8 hex chars, and
     })
     assert.equal(shortOk.ok, true)
     assert.equal(shortOk.revision, 2)
+
+    // 8-char prefix collision within same project/worktree returns ambiguous; full 64-char resolves
+    const pIdA = computePathId(projA)
+    const wtIdA1 = computePathId(wtA1)
+    const prefix8 = 'deadbeef'
+    const fullDigest1 = `${prefix8}${'1'.repeat(56)}`
+    const fullDigest2 = `${prefix8}${'2'.repeat(56)}`
+    const now = new Date().toISOString()
+    db.inTransaction(() => {
+      for (const [idx, dig] of [
+        ['SP-COLL-1', fullDigest1],
+        ['SP-COLL-2', fullDigest2],
+      ] as const) {
+        db.db
+          .prepare(
+            `INSERT INTO proposals (proposal_id, project_id, worktree_id, title, current_revision, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1, ?, ?)`,
+          )
+          .run(idx, pIdA, wtIdA1, idx, now, now)
+        db.db
+          .prepare(
+            `INSERT INTO revisions (revision_id, proposal_id, project_id, worktree_id, revision, state, rationale, evidence_version, review_digest, short_code, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1, 'pending_review', 'r', 'e', ?, ?, ?, ?)`,
+          )
+          .run(`${idx}@1`, idx, pIdA, wtIdA1, dig, prefix8, now, now)
+      }
+    })
+    const collRes = proposals.resolveShortCode({ projectRoot: projA, worktreeRoot: wtA1, prefix: prefix8 })
+    assert.equal(collRes.ok, false)
+    assert.equal(collRes.kind, 'ambiguous')
+    const fullRes = proposals.resolveShortCode({ projectRoot: projA, worktreeRoot: wtA1, prefix: fullDigest2 })
+    assert.equal(fullRes.ok, true)
+    assert.equal(fullRes.proposalId, 'SP-COLL-2')
 
     // Isolation: wtA2 and projB cannot see SP-A1
     assert.equal(proposals.listProposals({ projectRoot: projA, worktreeRoot: wtA2 }).length, 0)

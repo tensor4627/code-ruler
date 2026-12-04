@@ -14,17 +14,22 @@ function applyHunksInMemory(beforeText: string | null, patchText: string): strin
   const lines = patchText.split('\n')
   if (lines[lines.length - 1] === '') lines.pop()
 
-  const headerFrom = lines[0]?.slice(4)
-  const headerTo = lines[1]?.slice(4)
+  let i = 0
+  if (lines[i]?.startsWith('diff --git ')) i += 1
+  if (lines[i]?.startsWith('new file mode ') || lines[i]?.startsWith('deleted file mode ')) i += 1
+
+  const headerFrom = lines[i]?.slice(4)
+  const headerTo = lines[i + 1]?.slice(4)
+  i += 2
   if (headerTo === '/dev/null') return null
 
   const beforeLines: string[] = []
   if (beforeText !== null && beforeText.length > 0) {
     let start = 0
-    for (let i = 0; i < beforeText.length; i += 1) {
-      if (beforeText.charCodeAt(i) === 10) {
-        beforeLines.push(beforeText.slice(start, i + 1))
-        start = i + 1
+    for (let j = 0; j < beforeText.length; j += 1) {
+      if (beforeText.charCodeAt(j) === 10) {
+        beforeLines.push(beforeText.slice(start, j + 1))
+        start = j + 1
       }
     }
     if (start < beforeText.length) beforeLines.push(beforeText.slice(start))
@@ -33,7 +38,6 @@ function applyHunksInMemory(beforeText: string | null, patchText: string): strin
   const out: string[] = []
   let oldIdx = 0 // 0-based into beforeLines
 
-  let i = 2
   while (i < lines.length) {
     const hdr = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/.exec(lines[i])
     assert.ok(hdr, `Invalid hunk header: ${lines[i]}`)
@@ -147,6 +151,18 @@ test('Verification B: git apply reproduces exact bytes for Unicode, CRLF, no-EOF
         name: 'delete-existing-file',
         path: 'sub/removed.txt',
         before: 'old-1\nold-2\n',
+        after: null,
+      },
+      {
+        name: 'add-empty-file',
+        path: 'sub/empty-added.txt',
+        before: null,
+        after: '',
+      },
+      {
+        name: 'delete-empty-file',
+        path: 'sub/empty-removed.txt',
+        before: '',
         after: null,
       },
     ]

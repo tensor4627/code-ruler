@@ -18,7 +18,7 @@ Windows PowerShell 默认执行策略禁止直接运行 `.ps1` 脚本（包括 `
 
 ```powershell
 $env:PATH="D:\data\dsh-plugins\code-ruler\.tools\node;$env:PATH"
-$env:npm_config_store_dir="D:\data\dsh-plugins\code-ruler\.lab\pnpm-store"
+$env:pnpm_config_store_dir="D:\data\dsh-plugins\code-ruler\.lab\pnpm-store"
 function npm { & npm.cmd @args }
 function npx { & npx.cmd @args }
 function dsh { & npx.cmd --yes '@deepseek-ai/dsh@0.2.2-rc.3' @args }

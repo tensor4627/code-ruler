@@ -230,6 +230,62 @@ test('limited-exception.json five queries match PREC-X01 on first query only', (
         assert.deepEqual(matched, [], `Query ${idx} should not match PREC-X01`)
       }
     })
+
+    // Consuming precedent once exhausts maxUses (1) and subsequent lookup/use fails
+    const use1 = cases.recordPrecedentUse(exportTool, 'PREC-X01')
+    assert.equal(use1.ok, true)
+    if (use1.ok) assert.equal(use1.precedent.usedCount, 1)
+
+    const use2 = cases.recordPrecedentUse(exportTool, 'PREC-X01')
+    assert.equal(use2.ok, false)
+    if (!use2.ok) assert.equal(use2.kind, 'exhausted')
+
+    assert.deepEqual(
+      cases.findPrecedents({
+        projectRoot: exportTool,
+        targetObject: fixture.queries[0].reportId,
+        operation: fixture.queries[0].operationId,
+        at: fixture.queries[0].at,
+      }),
+      [],
+    )
+
+    // Register a multi-use precedent and revoke it
+    cases.registerPrecedent({
+      projectRoot: exportTool,
+      precedentId: 'PREC-X02',
+      caseIds: [fixture.caseId],
+      rulingText: 'Temporary multi-use',
+      decisionSource: fixture.decision,
+      targetObject: 'EX-17',
+      allowedOperation: 'OP-71',
+      validFrom: fixture.precedent.validFrom,
+      validUntil: fixture.precedent.validUntil,
+      maxUses: 5,
+    })
+    assert.equal(
+      cases.findPrecedents({
+        projectRoot: exportTool,
+        targetObject: 'EX-17',
+        operation: 'OP-71',
+        at: fixture.queries[0].at,
+      }).length,
+      1,
+    )
+    const rev = cases.revokePrecedent(exportTool, 'PREC-X02')
+    assert.equal(rev.ok, true)
+    assert.equal(
+      cases.findPrecedents({
+        projectRoot: exportTool,
+        targetObject: 'EX-17',
+        operation: 'OP-71',
+        at: fixture.queries[0].at,
+      }).length,
+      0,
+    )
+    const useRevoked = cases.recordPrecedentUse(exportTool, 'PREC-X02')
+    assert.equal(useRevoked.ok, false)
+    if (!useRevoked.ok) assert.equal(useRevoked.kind, 'revoked')
   } finally {
     db.close()
     rmSync(root, { recursive: true, force: true })

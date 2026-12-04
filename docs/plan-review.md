@@ -28,14 +28,15 @@
 - **宿主契约本地化**：依据交接包 `references/dsh/contracts/*.d.ts` 在 `packages/spec-dev-drift/src/host/dsh-types.ts` 中维护结构化类型声明，开发与运行期均不依赖上游 DSH npm 包。
 - **可擦除 TypeScript 语法**：`tsconfig` 启用 `erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`（构建时启用 `rewriteRelativeImportExtensions`）。源码禁止使用 `enum`、参数属性与 `namespace`，使得 Node 24 可直接运行 `.ts` 测试文件，`tsc` 仅负责静态类型检查与输出 `dist/`。
 
-## 5. 风险排序
+## 5. 风险排序与 Round 1/2 落地修正
 
-1. **高风险 · M0-4 可信人工来源（待下一轮专题攻关）**：rc.3 `CommandInvocation` 形参自身不携带调用方身份证明。候选落地路径有两条：
-   - 路径 A：命令仅通过 owner Peer 的客户端适配器触发，并叠加 `dsh-user-questions` 的 `approval` intent 阻塞确认卡（其 `ask()` 会拒绝 `origin === 'subagent'` 的会话）；
-   - 路径 B：使用 Gateway `@Remote` 方法配合 `remoteAccess` 的 owner 判定。
-   在尚未通过宿主源码核验并实测确认来源证明前，绝不放行自动审批，提案一律保留待审。
-2. **中风险 · M0-5 独立只读子会话与模型覆盖**：需核验 rc.3 subagent spawn 传递独立只读 preset 时对写工具、shell、PTC、MCP 及间接委派工具的拦截范围，以及 `provider / model / reasoning_effort` 继承与覆盖边界。
-3. **已收敛 · 持久化与崩溃恢复**：经离线验证 `node:sqlite` 可用；通过 `WAL` + `BEGIN IMMEDIATE` + 唯一 `op_id` + 逐文件 `apply_files` 日志 + 同目录临时文件原子替换实现并发互斥与进程重启恢复。
+1. **高风险 · M0-4 可信人工来源（已确认 rc.3 源码契约，纳入本轮实测）**：rc.3 `CommandInvocation` 形参自身不携带调用方身份证明。通过对照上游 `packages/interaction/user-questions/src/index.ts` 与 `packages/api/remotes/src/remote-events.ts` 核实：`ctx.userQuestions.ask()` 不要求开启 LLM turn，仅校验 `assertLiveRoot(agent)`（拒绝非活跃 agent 及 `origin === 'subagent'`）并通过 `user-questions/request` waterfall 仅向 owner Peer 投递 `approval` intent 确认卡；无 owner UI 时 fail closed（`NO_PROVIDER`），关闭/取消抛 `ASK_CANCELLED`/`ASK_ABORTED`。因此本轮直接以 `TrustedApprovalAdapter` 落地“命令经 `ctx.userQuestions.ask` approval intent 二次确认并绑定 `commandId` + 完整 `reviewDigest`”。
+2. **中风险 · M0-5 独立只读子会话与模型覆盖（已确认 rc.3 源码契约）**：`@deepseek-ai/dsh-tool-fs` 支持 `{ read: true, readImage: false, write: false, edit: false, applyPatch: false }`，配合 `@deepseek-ai/dsh-agent-preset` 声明 `sdd-drift-readonly` preset 与单调守卫 `spec-dev-drift/drift-guard`（`ctx.tools.guard`），实现技术性只读；三角色技能通过 `ctx.skills.registerProvider(...)` 以 `sdd-spec`、`sdd-dev`、`sdd-drift` 注册。
+3. **M0-6 UI 取舍结论**：v0.1 采用自包含离线 HTML 审阅页（绑定同一 `ReviewView` 与 `reviewDigest`）配合 rc.3 原生 `ui-user-questions` 确认卡；内置 React 详情页排入 v0.2。
+4. **已收敛 · 持久化、恢复与 Round 1 加固**：
+   - `pnpm` 使用 `pnpm_config_store_dir` 隔离 store 至 `.lab/pnpm-store`（修正此前 `npm_config_store_dir` 导致 `npm` 警告且 `pnpm` 仍写默认盘符的问题）；
+   - `decide()` 幂等校验 `op_id` 须绑定 `(projectId, worktreeId, proposalId, revision, digest, decision)` 六元组，不一致时返回 `op_id_conflict`；
+   - `StateDatabase.backup()` 与迁移前备份改用 `VACUUM INTO`，确保 WAL 模式下完整落盘备份。
 
 ## 6. 机读证据与状态矩阵
 
