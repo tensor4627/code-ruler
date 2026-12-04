@@ -19,9 +19,29 @@ export interface DshAgentSessionHeader {
   readonly agentPreset?: string
 }
 
+export interface DshSessionEpochHeader {
+  readonly config: {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+    readonly maxTokens?: number
+  }
+  readonly adapterDefaults?: {
+    readonly reasoningEffort?: boolean
+  }
+  readonly tools?: ReadonlyArray<{ readonly name: string }>
+}
+
 export interface DshAgentSession {
   readonly id: string
   readonly header: DshAgentSessionHeader
+  readonly requestHeader?: () => DshSessionEpochHeader | undefined
+}
+
+export interface DshAgentModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
 }
 
 export interface DshAgentLike {
@@ -31,6 +51,11 @@ export interface DshAgentLike {
     readonly provider?: string
     readonly model?: string
     readonly reasoningEffort?: string
+    readonly maxTokens?: number
+  }
+  readonly model?: {
+    current(): Readonly<DshAgentModelSelection> | undefined
+    select(selection: Readonly<DshAgentModelSelection>): void
   }
   readonly ctx?: DshPluginContext
 }
@@ -211,6 +236,43 @@ export interface DshAgentPresetsRegistry {
   }>
 }
 
+export interface DshSubagentResult {
+  readonly output: ReadonlyArray<{ readonly type: string; readonly text?: string }>
+  readonly diagnostic?: string
+  readonly stopReason: string
+}
+
+export interface DshSubagentActivation {
+  readonly childId: string
+  readonly name: string
+  readonly result: Promise<DshSubagentResult>
+  dispose(): Promise<void>
+}
+
+export interface DshSubagentRuntime {
+  startActivation(spec: {
+    readonly provider: string
+    readonly label: string
+    readonly agentPreset?: string
+    readonly cwd?: string
+    readonly delivery: 'parent' | 'caller'
+    readonly parent: unknown
+    readonly signal: AbortSignal
+    readonly prompt: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>
+    readonly agentOptions?: {
+      readonly provider?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+      readonly maxTokens?: number
+    }
+  }): Promise<DshSubagentActivation>
+}
+
+export interface DshLlmRuntime {
+  listProviders(): ReadonlyArray<{ readonly id: string; readonly name: string }>
+  listModels(provider: string): Promise<ReadonlyArray<{ readonly provider: string; readonly id: string; readonly name: string }>>
+}
+
 export interface DshPluginContext {
   readonly commands: DshCommandsService
   readonly skills?: DshSkillRegistry
@@ -219,10 +281,12 @@ export interface DshPluginContext {
   readonly workingDirectory?: DshWorkingDirectoryService
   readonly agents?: DshAgentsRegistry
   readonly agentPresets?: DshAgentPresetsRegistry
+  readonly subagents?: DshSubagentRuntime
+  readonly llm?: DshLlmRuntime
   readonly inject?: (deps: readonly string[], callback: (ctx: DshPluginContext) => void | (() => void)) => void
   readonly get?: <T = unknown>(serviceName: string) => T | undefined
   readonly effect?: (callback: () => void | (() => void), label?: string) => void | (() => void)
-  readonly on?: (event: string, listener: () => void) => () => void
+  readonly on?: (event: string, listener: (payload?: unknown) => void) => () => void
 }
 
 /**

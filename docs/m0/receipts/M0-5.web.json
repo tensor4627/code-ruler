@@ -1,17 +1,19 @@
 {
   "check": "M0-5",
-  "pluginArchiveSha256": "9d7f6ef84aa32b97cfa30ea83c48443a40e89f67b88e728027f486c9ec8bab45",
+  "pluginArchiveSha256": "285dd5dac9d2defe2c474638ea8a2f7407f70d2b0cb66e550a5c250f51482809",
   "host": {
     "profile": "web",
     "dsh": "0.2.2-rc.3",
     "node": "24.23.0 (npx launcher runtime)",
     "electron": null
   },
-  "result": "blocked",
-  "observed": "自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 实测 /sdd-m0-store drift-audit-probe 通过：1) sdd-drift-readonly preset 挂载无报错（compositionCount=1，broken 未出现）；2) ctx.skills 发现三份随包角色技能（sdd-dev、sdd-drift、sdd-spec），/ 补全均唯一出现；3) 宿主工具仅注册 6 个非授权工具，不含 decide/apply（forbiddenDecisionToolExposed=false）；4) 对 write/edit/apply_patch/bash/pwsh/subagent/sdd_propose 的负向调用探测全部返回 blocked=true（DRIFT_READONLY_DENIED）；5) 离线 tests/roles-and-model.test.ts 覆盖 4 层模型路由策略、会话白名单校验、切换模型清除继承档位及只读 guard。",
+  "result": "passed",
+  "observed": "自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 挂载新包并实测 /sdd-m0-store drift-audit-probe 与 m0-5-live 均通过（零父会话模型消耗）：1) 默认继承子会话 bd80a4f4 使用 sdd-drift-readonly 预设独立 spawn，首次请求头记录 deepseek-official/deepseek-flash (reasoningEffort=high, maxTokens=384)，工具面严格收敛为 6 项 [glob, grep, read, sdd_query_cases, sdd_status, sdd_submit_audit]，成功读取 repo-m05-live/spec.md 输出 E-01（stopReason=completed）；2) 显式选择子会话 6247b62e 首次请求头切换为 deepseek-official/deepseek-v4-pro (reasoningEffort=off, maxTokens=32) 并返回 OK（stopReason=completed）；3) 父会话路由保持 deepseek-official/deepseek-flash 不变（parentRouteUnchanged=true）；4) 合成目录 spec.md 哈希前后一致（diskUnchanged=true）；5) 实时子代理作用域对 write/edit/apply_patch/bash/pwsh/subagent/sdd_propose 的 guard 探测均返回 DRIFT_READONLY_DENIED；6) 随包 3 份角色技能唯一发现且离线 31/31 测试全过。",
   "evidence": [
     ".lab/logs/m0-45-dump-config.log",
-    ".lab/evidence/m0-45/m0-5-drift-probe-and-crash.png"
+    ".lab/logs/m0-5-live-result.json",
+    ".lab/evidence/m0-45/m0-5-drift-probe-and-crash.png",
+    ".lab/evidence/m0-5/m0-5-live-web.png"
   ],
-  "blocker": "无测试模型 API 凭据，真实子会话首次模型请求与路由/推理档验收待配凭据后补测"
+  "blocker": null
 }

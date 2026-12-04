@@ -2,9 +2,9 @@
 
 本文件由 `tools/receipts-matrix.mjs` 根据 `docs/m0/receipts/*.json` 自动生成。
 
-- passed: 5
+- passed: 6
 - failed: 0
-- blocked: 7
+- blocked: 6
 - not_run: 0
 
 | 检查项 | Profile | DSH | Node / Electron | 状态 | 归档 SHA-256（前 12 位） | 观测摘要 / 阻点 | 回执 |
@@ -18,6 +18,6 @@
 | M0-4 | desktop | 0.2.2-rc.5 (observed only; target rc.3 unavailable) | node 24.21.0 / electron 44.7.0 | `blocked` | - | 受限于无隔离 rc.3 Desktop 测试环境，未在 Desktop 中验证人工确认来源。；阻点: 本机 Desktop 为 0.2.2-rc.5 且为用户日常 profile，无隔离 rc.3 Desktop 测试环境 | [JSON](receipts/M0-4.desktop.json) |
 | M0-4 | web | 0.2.2-rc.3 | node 24.23.0 (npx launcher runtime) | `passed` | `a53c4ec4f940` | 自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 实测 TrustedApprovalAdapter 经 ctx.userQuestions.ask(approval intent) 的人工来源验证（无需模型或 API Key）：1) 轮次 A：/sdd-m0-store auth-demo 使 /api/commands/execute 挂起并弹出确认卡，选择“取消”并提交后返回 cancelled_by_user，status 保持 pending_review 且磁盘 docs/spec.md 与 docs/guide.md 保持基线；2) 轮次 B：再次执行 auth-demo 并在确认卡选择“确认批准并采纳”并提交后，写盘达到 applied（filesWrittenCount=2），decision 绑定 commandId（cmd-b8a15250-3）、sessionId 与完整 reviewDigest（f2c17f3b...）及 source.kind=dsh-user-questions-approval；3) 轮次 C：/sdd-m0-store auth-demo-stale 对已应用修订返回 rejected=true（already_decided）且未弹出确认卡。离线单测 tests/trusted-approval.test.ts 另已覆盖 subagent 拒绝、NO_PROVIDER 与 ASK_CANCELLED。 | [JSON](receipts/M0-4.web.json) |
 | M0-5 | desktop | 0.2.2-rc.5 (observed only; target rc.3 unavailable) | node 24.21.0 / electron 44.7.0 | `blocked` | - | 受限于无隔离 rc.3 Desktop 测试环境，未在 Desktop 中验证独立只读子会话与模型路由。；阻点: 本机 Desktop 为 0.2.2-rc.5 且为用户日常 profile，无隔离 rc.3 Desktop 测试环境 | [JSON](receipts/M0-5.desktop.json) |
-| M0-5 | web | 0.2.2-rc.3 | node 24.23.0 (npx launcher runtime) | `blocked` | `9d7f6ef84aa3` | 自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 实测 /sdd-m0-store drift-audit-probe 通过：1) sdd-drift-readonly preset 挂载无报错（compositionCount=1，broken 未出现）；2) ctx.skills 发现三份随包角色技能（sdd-dev、sdd-drift、sdd-spec），/ 补全均唯一出现；3) 宿主工具仅注册 6 个非授权工具，不含 decide/apply（forbiddenDecisionToolExposed=false）；4) 对 write/edit/apply_patch/bash/pwsh/subagent/sdd_propose 的负向调用探测全部返回 blocked=true（DRIFT_READONLY_DENIED）；5) 离线 tests/roles-and-model.test.ts 覆盖 4 层模型路由策略、会话白名单校验、切换模型清除继承档位及只读 guard。；阻点: 无测试模型 API 凭据，真实子会话首次模型请求与路由/推理档验收待配凭据后补测 | [JSON](receipts/M0-5.web.json) |
+| M0-5 | web | 0.2.2-rc.3 | node 24.23.0 (npx launcher runtime) | `passed` | `285dd5dac9d2` | 自动化 UI 操作（非人工）：在隔离 .lab/web-home-3 挂载新包并实测 /sdd-m0-store drift-audit-probe 与 m0-5-live 均通过（零父会话模型消耗）：1) 默认继承子会话 bd80a4f4 使用 sdd-drift-readonly 预设独立 spawn，首次请求头记录 deepseek-official/deepseek-flash (reasoningEffort=high, maxTokens=384)，工具面严格收敛为 6 项 [glob, grep, read, sdd_query_cases, sdd_status, sdd_submit_audit]，成功读取 repo-m05-live/spec.md 输出 E-01（stopReason=completed）；2) 显式选择子会话 6247b62e 首次请求头切换为 deepseek-official/deepseek-v4-pro (reasoningEffort=off, maxTokens=32) 并返回 OK（stopReason=completed）；3) 父会话路由保持 deepseek-official/deepseek-flash 不变（parentRouteUnchanged=true）；4) 合成目录 spec.md 哈希前后一致（diskUnchanged=true）；5) 实时子代理作用域对 write/edit/apply_patch/bash/pwsh/subagent/sdd_propose 的 guard 探测均返回 DRIFT_READONLY_DENIED；6) 随包 3 份角色技能唯一发现且离线 31/31 测试全过。 | [JSON](receipts/M0-5.web.json) |
 | M0-6 | desktop | 0.2.2-rc.5 (observed only; target rc.3 unavailable) | node 24.21.0 / electron 44.7.0 | `blocked` | - | 受限于无隔离 rc.3 Desktop 测试环境，未在 Desktop 中试接内置审批页。；阻点: 本机 Desktop 为 0.2.2-rc.5 且为用户日常 profile，无隔离 rc.3 Desktop 测试环境 | [JSON](receipts/M0-6.desktop.json) |
 | M0-6 | web | 0.2.2-rc.3 | node 24.23.0 (npx launcher runtime) | `passed` | `9d7f6ef84aa3` | 已完成 rc.3 Web UI 试接与架构取舍：rc.3 原生 @deepseek-ai/dsh-client-ui-user-questions 已直接支持 approval intent 阻塞确认卡，且无需单独打包浏览器 React companion bundle；配合基于同一 ReviewView 导出的自包含离线 HTML（src/review/html-renderer.ts，/sdd review export）与 /sdd review approve\|return\|reject 命令可完整走通审阅与可信确认。按第 2 稿计划，v0.1 采用“离线 HTML + 原生确认卡”作为基线交付，内置 React 审阅详情页排入 v0.2。 | [JSON](receipts/M0-6.web.json) |

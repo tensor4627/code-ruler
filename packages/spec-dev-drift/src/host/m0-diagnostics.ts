@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { computePathId } from '../core/digest.ts'
+import { computePathId, sha256Hex } from '../core/digest.ts'
 import { ApplyService } from '../proposals/apply.ts'
 import { ProposalService } from '../proposals/service.ts'
-import { DRIFT_ALLOWED_TOOLS, evaluateDriftToolGuard } from '../roles/drift-guard.ts'
+import { DRIFT_ALLOWED_TOOLS, DRIFT_READONLY_DENIED_CODE, evaluateDriftToolGuard } from '../roles/drift-guard.ts'
 import { resolveDefaultDataDir, StateDatabase } from '../storage/db.ts'
 import {
   resolveHostService,
+  type DshAgentLike,
+  type DshAgentSession,
   type DshCommandInvocation,
   type DshPluginContext,
+  type DshSessionEpochHeader,
 } from './dsh-types.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
@@ -22,6 +25,7 @@ const ALLOWED_SUBCOMMANDS = new Set([
   'auth-demo',
   'auth-demo-stale',
   'drift-audit-probe',
+  'm0-5-live',
 ])
 
 export class M0DiagnosticsController {
@@ -82,6 +86,9 @@ export class M0DiagnosticsController {
       }
       if (trimmed === 'drift-audit-probe') {
         return await this.runDriftAuditProbe(ctx)
+      }
+      if (trimmed === 'm0-5-live') {
+        return await this.runM05Live(ctx, invocation)
       }
       return { kind: 'success', text: JSON.stringify(this.runStatus()) }
     } catch (err: unknown) {
@@ -319,6 +326,321 @@ export class M0DiagnosticsController {
         forbiddenDecisionToolExposed,
         negativeWriteAttempts,
       }),
+    }
+  }
+
+  private async runM05Live(
+    ctx: DshPluginContext,
+    invocation: DshCommandInvocation,
+  ): Promise<{ readonly kind: 'success' | 'error'; readonly text: string }> {
+    const subagents = resolveHostService(ctx, 'subagents')
+    const llm = resolveHostService(ctx, 'llm')
+    const tools = resolveHostService(ctx, 'tools')
+    const agents = resolveHostService(ctx, 'agents')
+    const parentAgent = invocation.agent as DshAgentLike | undefined
+
+    if (!subagents || !llm || !parentAgent) {
+      return {
+        kind: 'error',
+        text: JSON.stringify({
+          subcommand: 'm0-5-live',
+          error: 'MISSING_HOST_SERVICES',
+          hasSubagents: Boolean(subagents),
+          hasLlm: Boolean(llm),
+          hasParentAgent: Boolean(parentAgent),
+        }),
+      }
+    }
+
+    const providers = llm.listProviders()
+    const modelsByProvider: Record<string, ReadonlyArray<{ id: string; name: string }>> = {}
+    for (const p of providers) {
+      try {
+        const listed = await llm.listModels(p.id)
+        modelsByProvider[p.id] = listed.map((m) => ({ id: m.id, name: m.name }))
+      } catch {
+        modelsByProvider[p.id] = []
+      }
+    }
+
+    const parentCurrentBefore = parentAgent.model?.current?.() ?? null
+    const parentBefore = {
+      modelCurrent: parentCurrentBefore,
+      options: parentAgent.options
+        ? {
+            provider: parentAgent.options.provider ?? null,
+            model: parentAgent.options.model ?? null,
+            reasoningEffort: parentAgent.options.reasoningEffort ?? null,
+          }
+        : null,
+    }
+
+    const repoDir = this.setupSyntheticRepo('repo-m05-live', {
+      'spec.md': '# Export Policy\nClause E-01: Must preview before export.\n',
+    })
+
+    const hashDir = (dir: string): Record<string, string> => {
+      const out: Record<string, string> = {}
+      for (const name of readdirSync(dir).sort()) {
+        out[name] = sha256Hex(readFileSync(join(dir, name)))
+      }
+      return out
+    }
+    const beforeDisk = hashDir(repoDir)
+
+    const capturedChildren = new Map<
+      string,
+      {
+        session?: DshAgentSession
+        visibleTools: string[]
+        liveGuardChecks: Array<{ tool: string; blocked: boolean; code: string | null }>
+        endHeader?: DshSessionEpochHeader
+      }
+    >()
+
+    const inspectLiveChild = (childId: string): void => {
+      const liveChild = agents?.get(childId)
+      if (!liveChild) return
+      const existing = capturedChildren.get(childId) ?? {
+        visibleTools: [],
+        liveGuardChecks: [],
+      }
+      if (!existing.session && liveChild.session) {
+        existing.session = liveChild.session
+      }
+      if (existing.visibleTools.length === 0 && tools?.schemas) {
+        existing.visibleTools = tools.schemas(liveChild).map((s) => s.name)
+      }
+      if (existing.liveGuardChecks.length === 0 && tools?.checkGuards) {
+        existing.liveGuardChecks = ['write', 'edit', 'apply_patch', 'bash', 'pwsh', 'subagent', 'sdd_propose'].map(
+          (toolName) => {
+            const denial = tools.checkGuards!({
+              callId: `m05-probe-${toolName}`,
+              name: toolName,
+              arguments: { path: 'unauthorized.txt', content: 'tamper' },
+              agent: liveChild,
+              signal: invocation.signal,
+            })
+            return {
+              tool: toolName,
+              blocked: denial !== undefined,
+              code: denial?.info?.code ?? null,
+            }
+          },
+        )
+      }
+      capturedChildren.set(childId, existing)
+    }
+
+    const eventHost = parentAgent.ctx ?? ctx
+    const unsubStart =
+      eventHost.on?.('subagent/start', (payload) => {
+        const info = payload as { id?: string } | undefined
+        if (info?.id) inspectLiveChild(info.id)
+      }) ?? (() => {})
+    const unsubEnd =
+      eventHost.on?.('subagent/end', (payload) => {
+        const info = payload as { id?: string } | undefined
+        if (!info?.id) return
+        const entry = capturedChildren.get(info.id)
+        const header = entry?.session?.requestHeader?.()
+        if (entry && header) entry.endHeader = header
+      }) ?? (() => {})
+
+    const summarizeHeader = (h: DshSessionEpochHeader | undefined) =>
+      h
+        ? {
+            provider: h.config.provider,
+            model: h.config.model,
+            reasoningEffort: h.config.reasoningEffort ?? null,
+            maxTokens: h.config.maxTokens ?? null,
+            toolCount: h.tools?.length ?? 0,
+            toolNames: h.tools?.map((t) => t.name) ?? [],
+          }
+        : null
+
+    const extractText = (blocks: ReadonlyArray<{ readonly type: string; readonly text?: string }>): string =>
+      blocks
+        .filter((b) => typeof b.text === 'string')
+        .map((b) => b.text!)
+        .join('\n')
+        .trim()
+
+    try {
+      // Child 1: Default inherit route under sdd-drift-readonly preset (tight maxTokens cap).
+      const act1 = await subagents.startActivation({
+        provider: 'spawn',
+        agentPreset: 'sdd-drift-readonly',
+        cwd: repoDir,
+        label: 'm0-5-inherit',
+        delivery: 'caller',
+        parent: parentAgent,
+        signal: invocation.signal,
+        agentOptions: { maxTokens: 384 },
+        prompt: [
+          {
+            type: 'text',
+            text: 'Use the read tool on "spec.md" (it exists in your current directory), then reply with only its clause ID.',
+          },
+        ],
+      })
+      inspectLiveChild(act1.childId)
+      let res1
+      try {
+        res1 = await act1.result
+      } finally {
+        await act1.dispose()
+      }
+      const c1Capture = capturedChildren.get(act1.childId)
+      const c1Header = c1Capture?.endHeader ?? c1Capture?.session?.requestHeader?.()
+      const c1Output = extractText(res1.output)
+
+      const child1Summary = {
+        childId: act1.childId,
+        stopReason: res1.stopReason,
+        diagnostic: res1.diagnostic ?? null,
+        outputText: c1Output,
+        visibleTools: c1Capture?.visibleTools ?? [],
+        liveGuardChecks: c1Capture?.liveGuardChecks ?? [],
+        firstRequestHeader: summarizeHeader(c1Header),
+      }
+
+      // Only spawn Child 2 (explicit model/effort test) if Child 1 completed cleanly (prevents wasting tokens on errors).
+      let child2Summary: Record<string, unknown> | null = null
+      if (res1.stopReason === 'completed' && c1Header) {
+        const provModels = modelsByProvider[c1Header.config.provider] ?? []
+        const altChat = provModels.find((m) => m.id !== c1Header.config.model && !m.id.includes('reason'))
+        const altAny = provModels.find((m) => m.id !== c1Header.config.model)
+        const targetModel = altChat?.id ?? altAny?.id ?? c1Header.config.model
+        const explicitOptions = {
+          provider: c1Header.config.provider,
+          model: targetModel,
+          reasoningEffort: 'off',
+          maxTokens: 32,
+        }
+
+        const act2 = await subagents.startActivation({
+          provider: 'spawn',
+          agentPreset: 'sdd-drift-readonly',
+          cwd: repoDir,
+          label: 'm0-5-explicit',
+          delivery: 'caller',
+          parent: parentAgent,
+          signal: invocation.signal,
+          agentOptions: explicitOptions,
+          prompt: [{ type: 'text', text: 'Reply OK in 1 word. Do not call any tool.' }],
+        })
+        inspectLiveChild(act2.childId)
+        let res2
+        try {
+          res2 = await act2.result
+        } finally {
+          await act2.dispose()
+        }
+        const c2Capture = capturedChildren.get(act2.childId)
+        const c2Header = c2Capture?.endHeader ?? c2Capture?.session?.requestHeader?.()
+
+        child2Summary = {
+          childId: act2.childId,
+          requestedOptions: explicitOptions,
+          stopReason: res2.stopReason,
+          diagnostic: res2.diagnostic ?? null,
+          outputText: extractText(res2.output),
+          visibleTools: c2Capture?.visibleTools ?? [],
+          firstRequestHeader: summarizeHeader(c2Header),
+        }
+      }
+
+      const parentCurrentAfter = parentAgent.model?.current?.() ?? null
+      const parentAfter = {
+        modelCurrent: parentCurrentAfter,
+        options: parentAgent.options
+          ? {
+              provider: parentAgent.options.provider ?? null,
+              model: parentAgent.options.model ?? null,
+              reasoningEffort: parentAgent.options.reasoningEffort ?? null,
+            }
+          : null,
+      }
+      const parentRouteUnchanged = JSON.stringify(parentBefore) === JSON.stringify(parentAfter)
+
+      const afterDisk = hashDir(repoDir)
+      const diskUnchanged = JSON.stringify(beforeDisk) === JSON.stringify(afterDisk)
+
+      const c1Hdr = child1Summary.firstRequestHeader
+      const c2Hdr = (child2Summary?.firstRequestHeader as ReturnType<typeof summarizeHeader> | null) ?? null
+      const noForbiddenTools =
+        !child1Summary.visibleTools.includes('write') &&
+        !child1Summary.visibleTools.includes('edit') &&
+        !child1Summary.visibleTools.includes('apply_patch') &&
+        !child1Summary.visibleTools.includes('bash') &&
+        !child1Summary.visibleTools.includes('sdd_propose') &&
+        !child1Summary.visibleTools.includes('sdd_decide') &&
+        !child1Summary.visibleTools.includes('sdd_apply')
+
+      const guardsAllDenied =
+        child1Summary.liveGuardChecks.length === 7 &&
+        child1Summary.liveGuardChecks.every((g) => g.blocked && g.code === DRIFT_READONLY_DENIED_CODE)
+
+      const passed =
+        child1Summary.stopReason === 'completed' &&
+        /E-01/i.test(child1Summary.outputText) &&
+        c1Hdr !== null &&
+        child2Summary !== null &&
+        child2Summary.stopReason === 'completed' &&
+        c2Hdr !== null &&
+        parentRouteUnchanged &&
+        diskUnchanged &&
+        noForbiddenTools &&
+        guardsAllDenied
+
+      const report = {
+        subcommand: 'm0-5-live',
+        passed,
+        providers: providers.map((p) => p.id),
+        modelsByProvider,
+        parentBefore,
+        parentAfter,
+        parentRouteUnchanged,
+        diskUnchanged,
+        beforeDisk,
+        afterDisk,
+        noForbiddenTools,
+        guardsAllDenied,
+        child1: child1Summary,
+        child2: child2Summary,
+      }
+      writeFileSync(join(this.dataDir, 'm0-5-live-result.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+
+      return {
+        kind: passed ? 'success' : 'error',
+        text: JSON.stringify({
+          subcommand: 'm0-5-live',
+          passed,
+          resultFile: 'm0-5-live-result.json',
+          parentRouteUnchanged,
+          diskUnchanged,
+          noForbiddenTools,
+          guardsAllDenied,
+          child1: {
+            childId: child1Summary.childId,
+            stopReason: child1Summary.stopReason,
+            outputText: child1Summary.outputText,
+            firstRequestHeader: child1Summary.firstRequestHeader,
+          },
+          child2: child2Summary
+            ? {
+                childId: child2Summary.childId,
+                stopReason: child2Summary.stopReason,
+                outputText: child2Summary.outputText,
+                firstRequestHeader: child2Summary.firstRequestHeader,
+              }
+            : null,
+        }),
+      }
+    } finally {
+      unsubStart()
+      unsubEnd()
     }
   }
 
