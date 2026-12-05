@@ -16,6 +16,7 @@ import { CodeRulerArchivesView } from './archives-view.ts'
 import { CheckIcon, ShieldIcon } from './icons.ts'
 import { CodeRulerReviewView } from './review-view.ts'
 import { formatIsoShort, formatTokenCount, Fragment, h, React, type ClientContext } from './runtime.ts'
+import { SegmentedControl } from './segmented-control.ts'
 
 export function CodeRulerSidebarIcon(props: { readonly size?: number }) {
   return h(ShieldIcon, { size: props?.size ?? 16 })
@@ -444,24 +445,16 @@ function TokenAnalyticsSection() {
       h(
         'div',
         { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' } },
-        h(
-          'div',
-          { className: 'cr-tabs', role: 'tablist', 'aria-label': '统计时间范围' },
-          (['all', '7d', '24h'] as const).map((r) =>
-            h(
-              'button',
-              {
-                key: r,
-                type: 'button',
-                role: 'tab',
-                'aria-selected': range === r,
-                className: `cr-tab${range === r ? ' is-active' : ''}`,
-                onClick: () => setRange(r),
-              },
-              r === 'all' ? '全部时间' : r === '7d' ? '近 7 天' : '近 24 小时',
-            ),
-          ),
-        ),
+        h(SegmentedControl<'all' | '7d' | '24h'>, {
+          label: '统计时间范围',
+          value: range,
+          onChange: setRange,
+          options: [
+            { value: 'all', label: '全部时间' },
+            { value: '7d', label: '近 7 天' },
+            { value: '24h', label: '近 24 小时' },
+          ],
+        }),
         summary &&
           summary.byProject.length > 0 &&
           h(
@@ -576,25 +569,17 @@ function TokenAnalyticsSection() {
             'div',
             { className: 'cr-card-title' },
             h('span', null, '角色用量分布'),
-            h(
-              'div',
-              { className: 'cr-tabs', role: 'tablist', 'aria-label': '用量明细视图' },
-              h(
-                'button',
-                { type: 'button', role: 'tab', 'aria-selected': scopeTab === 'overview', className: `cr-tab${scopeTab === 'overview' ? ' is-active' : ''}`, onClick: () => setScopeTab('overview') },
-                '按模型',
-              ),
-              h(
-                'button',
-                { type: 'button', role: 'tab', 'aria-selected': scopeTab === 'project', className: `cr-tab${scopeTab === 'project' ? ' is-active' : ''}`, onClick: () => setScopeTab('project') },
-                `按项目 (${summary.byProject.length})`,
-              ),
-              h(
-                'button',
-                { type: 'button', role: 'tab', 'aria-selected': scopeTab === 'session', className: `cr-tab${scopeTab === 'session' ? ' is-active' : ''}`, onClick: () => setScopeTab('session') },
-                `按会话 (${summary.bySession.length})`,
-              ),
-            ),
+            h(SegmentedControl<'overview' | 'project' | 'session'>, {
+              label: '用量明细视图',
+              size: 'sm',
+              value: scopeTab,
+              onChange: setScopeTab,
+              options: [
+                { value: 'overview', label: '按模型' },
+                { value: 'project', label: `按项目 (${summary.byProject.length})` },
+                { value: 'session', label: `按会话 (${summary.bySession.length})` },
+              ],
+            }),
           ),
           h(
             'div',
@@ -846,18 +831,29 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
-        'select',
-        {
-          className: 'cr-select',
-          'aria-label': 'CodeRuler 页面',
-          style: { maxWidth: '100%' },
+        Fragment,
+        null,
+        h(SegmentedControl<ControlPage>, {
+          label: 'CodeRuler 视图切换',
+          className: 'cr-nav-wide',
           value: activeTab,
-          onChange: (event: { currentTarget: HTMLSelectElement }) => {
-            const selected = visiblePages.find(({ value }) => value === event.currentTarget.value)
-            if (selected) setActiveTab(selected.value)
+          onChange: setActiveTab,
+          options: visiblePages,
+        }),
+        h(
+          'select',
+          {
+            className: 'cr-select cr-nav-narrow',
+            'aria-label': 'CodeRuler 页面',
+            style: { maxWidth: '100%' },
+            value: activeTab,
+            onChange: (event: { currentTarget: HTMLSelectElement }) => {
+              const selected = visiblePages.find(({ value }) => value === event.currentTarget.value)
+              if (selected) setActiveTab(selected.value)
+            },
           },
-        },
-        visiblePages.map(({ value, label }) => h('option', { key: value, value }, label)),
+          visiblePages.map(({ value, label }) => h('option', { key: value, value }, label)),
+        ),
       ),
     ),
     h(

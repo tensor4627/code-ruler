@@ -1,4 +1,5 @@
 import type { ReviewAnnotationDto } from './api.ts'
+import { SafeMarkdownView } from './markdown-view.ts'
 import {
   EMPTY_DISCUSSION, fetchDiscussion, postDiscussion,
   type DiscussionAction, type DiscussionMessage, type DiscussionModelRoute, type DiscussionSnapshot,
@@ -291,10 +292,13 @@ export function ReviewQuestionPane({
     const isUser = message.role === 'user'
     return h(
       'div', { key: message.id, className: 'cr-question-turn' },
-      message.text && h('p', {
-        className: isUser ? 'cr-question-user' : 'cr-question-answer',
-        'aria-label': isUser ? undefined : 'Spec 的回答',
-      }, message.text),
+      message.text && (isUser
+        ? h('p', { className: 'cr-question-user' }, message.text)
+        : h(
+            'div',
+            { className: 'cr-question-answer', 'aria-label': 'Spec 的回答' },
+            h(SafeMarkdownView, { source: message.text, className: 'cr-md-inline' }),
+          )),
       isUser && message.steering.map((text, index) => h(
         'p', { className: 'cr-question-user cr-question-guidance', key: index }, h('small', null, '引导'), text,
       )),
@@ -306,7 +310,13 @@ export function ReviewQuestionPane({
           onClick: () => void submit('cancel', message.turnId),
         }, '取消'),
       ),
-      message.state === 'running' && !isUser && !message.text && h('span', { className: 'cr-question-typing', role: 'status' }, 'Spec 正在回复…'),
+      message.state === 'running' && !isUser && !message.text &&
+        h(
+          'span',
+          { className: 'cr-question-typing', role: 'status' },
+          'Spec 正在回复',
+          h('span', { className: 'cr-typing-dots', 'aria-hidden': true }, h('span', null), h('span', null), h('span', null)),
+        ),
       message.state === 'stopped' && !isUser && h('span', { className: 'cr-question-typing' }, '已停止'),
       !isUser && message.error && h('p', { className: 'cr-question-error', role: 'status' }, message.error),
     )

@@ -678,17 +678,21 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
         h(
           'div',
           { className: 'cr-review-action-buttons', role: 'group', 'aria-label': '提案审阅操作' },
-          (inline.readyCount > 0 || inline.processingCount > 0) &&
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'cr-btn cr-btn-xs cr-btn-amber',
-                disabled: actionsDisabled || inline.readyCount === 0,
-                onClick: () => void inline.process(),
-              },
-              inline.processingCount ? `正在处理 (${inline.processingCount})` : `发送批注 (${inline.readyCount})`,
-            ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: `cr-btn cr-btn-xs${inline.readyCount > 0 || inline.processingCount > 0 ? ' cr-btn-amber' : ''}`,
+              disabled: actionsDisabled || inline.readyCount === 0,
+              title: inline.readyCount === 0 ? '划选正文添加批注后可批量处理' : undefined,
+              onClick: () => void inline.process(),
+            },
+            inline.processingCount
+              ? `正在处理批注 (${inline.processingCount})`
+              : inline.readyCount > 0
+                ? `处理所有批注 (${inline.readyCount})`
+                : '处理所有批注',
+          ),
           h(
             'button',
             {
@@ -869,6 +873,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                     'span',
                     { className: 'cr-proposal-rail-details-content' },
                     h('span', null, `${proposal.fileCount} 个文件 · ${proposal.hunkCount} 处修改${annotationCount > 0 ? ` · ${annotationCount} 条批注` : ''}`),
+                    h('span', { style: { fontFamily: 'var(--cr-font-mono)', opacity: 0.72 } }, `#${proposal.shortCode}`),
                   ),
                 ),
               )
@@ -1010,12 +1015,10 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                       ),
                     ),
                   ),
-                  h(
-                    'div',
-                    { className: `cr-collapse-body${isCollapsed ? ' is-collapsed' : ''}`, 'aria-hidden': isCollapsed, inert: isCollapsed },
+                  !isCollapsed &&
                     h(
                       'div',
-                      { className: 'cr-collapse-inner' },
+                      { className: 'cr-view-enter' },
                       isRendered && h(MarkdownRevisionPreview, { file, layout: diffLayout, marks }),
                       file.hunks.length === 0
                         ? h(
@@ -1071,7 +1074,6 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                           }),
                       renderLegacyAnnotations(file.path),
                     ),
-                  ),
                 )
               }),
             ),
