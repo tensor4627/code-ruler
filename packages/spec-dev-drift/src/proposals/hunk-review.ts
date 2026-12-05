@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { StateDatabase, RevisionState } from '../storage/db.ts'
 import { ApplyService, type ApplyResult } from './apply.ts'
 import { isWellFormedReviewText, normalizeReviewText, reviewTextLine } from './annotation-range.ts'
-import { splitLinesRaw } from './diff.ts'
+import { countUnifiedDiffHunks, splitLinesRaw } from './diff.ts'
 import {
   ProposalService,
   type DecideResult,
@@ -331,17 +331,30 @@ export class HunkReviewService {
       openCountByRev.set(`${cr.proposal_id}@${cr.revision}`, Number(cr.cnt))
     }
 
-    return rows.map((row) => {
-      const revView = this.proposals.getReview({
-        ...binding,
-        proposalId: row.proposal_id,
-        revision: row.current_revision,
-      })
-      const fileCount = revView?.files.length ?? 0
-      const hunkCount = revView
-        ? revView.files.reduce((sum, f) => sum + Math.max(1, f.hunks.length), 0)
-        : 0
+    // Batch-fetch only diff_patch for current revisions (no before_blob/after_blob I/O or full diff parse).
+    const fileRows = this.storage
+      .stmt(
+        `SELECT rf.revision_id, rf.diff_patch
+         FROM revision_files rf
+         JOIN revisions r ON r.revision_id = rf.revision_id
+         JOIN proposals p
+           ON p.project_id = r.project_id
+          AND p.worktree_id = r.worktree_id
+          AND p.proposal_id = r.proposal_id
+          AND p.current_revision = r.revision
+         WHERE p.project_id = ? AND p.worktree_id = ?`,
+      )
+      .all(projectId, worktreeId) as Array<{ revision_id: string; diff_patch: string }>
+    const statsByRevId = new Map<string, { fileCount: number; hunkCount: number }>()
+    for (const fr of fileRows) {
+      const cur = statsByRevId.get(fr.revision_id) ?? { fileCount: 0, hunkCount: 0 }
+      cur.fileCount += 1
+      cur.hunkCount += Math.max(1, countUnifiedDiffHunks(fr.diff_patch))
+      statsByRevId.set(fr.revision_id, cur)
+    }
 
+    return rows.map((row) => {
+      const stats = statsByRevId.get(row.revision_id)
       return {
         proposalId: row.proposal_id,
         title: row.title,
@@ -349,8 +362,8 @@ export class HunkReviewService {
         state: row.state,
         reviewDigest: row.review_digest,
         shortCode: row.short_code,
-        fileCount,
-        hunkCount,
+        fileCount: stats?.fileCount ?? 0,
+        hunkCount: stats?.hunkCount ?? 0,
         openAnnotationCount: openCountByRev.get(`${row.proposal_id}@${row.current_revision}`) ?? 0,
         createdAt: row.created_at,
         updatedAt: row.updated_at,

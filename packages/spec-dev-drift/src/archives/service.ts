@@ -145,16 +145,29 @@ export function classifyArchivePath(relPath: string): ArchiveCategory {
 export function parseMarkdownOutline(text: string): ArchiveOutlineItem[] {
   const items: ArchiveOutlineItem[] = []
   const lines = text.split(/\r?\n/)
-  let inFence = false
+  let fenceChar: '`' | '~' | null = null
+  let fenceLen = 0
 
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]
-    const trimmed = line.trim()
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence
+    const trimmed = lines[i].trim()
+    if (fenceChar === null) {
+      const open = /^(`{3,}|~{3,})(.*)$/.exec(trimmed)
+      if (open) {
+        const ch = open[1][0] as '`' | '~'
+        if (ch === '~' || !open[2].includes('`')) {
+          fenceChar = ch
+          fenceLen = open[1].length
+          continue
+        }
+      }
+    } else {
+      const close = /^(`{3,}|~{3,})\s*$/.exec(trimmed)
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = null
+        fenceLen = 0
+      }
       continue
     }
-    if (inFence) continue
 
     const m = /^(#{1,4})\s+(.+?)(?:\s+#+\s*)?$/.exec(trimmed)
     if (!m) continue
@@ -267,6 +280,7 @@ export class ArchiveService {
     worktreeId: string,
     config: ProjectConfig,
     configured: boolean,
+    snapshotCache: Map<string, ReturnType<typeof captureWorktreeSnapshot>>,
   ): string[] {
     const seenLower = new Map<string, string>()
     const addPath = (raw: string): void => {
@@ -301,6 +315,7 @@ export class ArchiveService {
     for (const name of ROOT_GOVERNANCE_FILES) {
       const snap = captureWorktreeSnapshot(binding.worktreeRoot, name)
       if (snap.status === 'ok' && snap.exists && snap.bytes.byteLength <= MAX_DOC_BYTES) {
+        snapshotCache.set(snap.path.toLowerCase(), snap)
         addPath(snap.path)
       }
     }
@@ -337,6 +352,7 @@ export class ArchiveService {
         } else if (ent.isFile() && hasAllowedDocExtension(ent.name)) {
           const snap = captureWorktreeSnapshot(binding.worktreeRoot, childRel)
           if (snap.status === 'ok' && snap.exists && snap.bytes.byteLength <= MAX_DOC_BYTES) {
+            snapshotCache.set(snap.path.toLowerCase(), snap)
             addPath(snap.path)
             discovered += 1
           }
@@ -403,23 +419,91 @@ export class ArchiveService {
   private listCasesWithTimeline(projectRoot: string): ArchiveCaseEntry[] {
     const projectId = computePathId(projectRoot)
     const rawCases = this.cases.findCases({ projectRoot })
-    return rawCases.map((c) => {
-      const events = this.storage
-        .stmt(
-          `SELECT event_type, detail_json, created_at
-           FROM case_events WHERE project_id = ? AND case_id = ?
-           ORDER BY id ASC`,
-        )
-        .all(projectId, c.caseId) as Array<{ event_type: string; detail_json: string; created_at: string }>
-      return {
-        ...c,
-        timeline: events.map((e) => ({
-          eventType: e.event_type,
-          detail: JSON.parse(e.detail_json) as Record<string, unknown>,
-          createdAt: e.created_at,
-        })),
+    if (rawCases.length === 0) return []
+    const eventRows = this.storage
+      .stmt(
+        `SELECT case_id, event_type, detail_json, created_at
+         FROM case_events WHERE project_id = ?
+         ORDER BY id ASC`,
+      )
+      .all(projectId) as Array<{ case_id: string; event_type: string; detail_json: string; created_at: string }>
+    const eventsByCase = new Map<string, ArchiveCaseTimelineItem[]>()
+    for (const e of eventRows) {
+      let list = eventsByCase.get(e.case_id)
+      if (!list) {
+        list = []
+        eventsByCase.set(e.case_id, list)
       }
-    })
+      list.push({
+        eventType: e.event_type,
+        detail: JSON.parse(e.detail_json) as Record<string, unknown>,
+        createdAt: e.created_at,
+      })
+    }
+    return rawCases.map((c) => ({
+      ...c,
+      timeline: eventsByCase.get(c.caseId) ?? [],
+    }))
+  }
+
+  private getAllFileRevisionHistories(
+    projectId: string,
+    worktreeId: string,
+  ): Map<string, ArchiveRevisionHistoryItem[]> {
+    const rows = this.storage
+      .stmt(
+        `SELECT rf.path, r.proposal_id, r.revision, p.title, r.state, r.short_code, r.rationale, r.evidence_version,
+                rf.op, r.created_at,
+                d.decision, d.decided_at, d.source_json,
+                ao.status AS apply_status
+         FROM revision_files rf
+         JOIN revisions r ON r.revision_id = rf.revision_id
+         JOIN proposals p ON p.project_id = r.project_id AND p.worktree_id = r.worktree_id AND p.proposal_id = r.proposal_id
+         LEFT JOIN decisions d ON d.revision_id = r.revision_id
+         LEFT JOIN apply_operations ao ON ao.decision_id = d.decision_id
+         WHERE r.project_id = ? AND r.worktree_id = ?
+         ORDER BY r.created_at DESC, r.revision DESC`,
+      )
+      .all(projectId, worktreeId) as Array<{
+      path: string
+      proposal_id: string
+      revision: number
+      title: string
+      state: RevisionState
+      short_code: string
+      rationale: string
+      evidence_version: string
+      op: FileChangeOp
+      created_at: string
+      decision: string | null
+      decided_at: string | null
+      source_json: string | null
+      apply_status: string | null
+    }>
+    const map = new Map<string, ArchiveRevisionHistoryItem[]>()
+    for (const r of rows) {
+      let list = map.get(r.path)
+      if (!list) {
+        list = []
+        map.set(r.path, list)
+      }
+      list.push({
+        proposalId: r.proposal_id,
+        revision: r.revision,
+        title: r.title,
+        state: r.state,
+        shortCode: r.short_code,
+        rationale: r.rationale,
+        evidenceVersion: r.evidence_version,
+        op: r.op,
+        decision: r.decision,
+        decidedAt: r.decided_at,
+        decisionSource: r.source_json ? (JSON.parse(r.source_json) as Record<string, unknown>) : null,
+        applyStatus: r.apply_status,
+        createdAt: r.created_at,
+      })
+    }
+    return map
   }
 
   private getFileRevisionHistory(
@@ -492,21 +576,23 @@ export class ArchiveService {
     const metaMap = this.getStoredDocMetaMap(projectId)
     const precedents = this.listAllPrecedentsForProject(projectId)
     const cases = this.listCasesWithTimeline(binding.projectRoot)
+    const historyByPath = this.getAllFileRevisionHistories(projectId, worktreeId)
+    const snapshotCache = new Map<string, ReturnType<typeof captureWorktreeSnapshot>>()
 
-    const paths = this.collectCandidatePaths(binding, projectId, worktreeId, projectConfig, configured)
+    const paths = this.collectCandidatePaths(binding, projectId, worktreeId, projectConfig, configured, snapshotCache)
     const documents: ArchiveDocumentSummary[] = paths.map((relPath) => {
-      const snap = captureWorktreeSnapshot(binding.worktreeRoot, relPath)
+      const lowerRel = relPath.toLowerCase()
+      const snap = snapshotCache.get(lowerRel) ?? captureWorktreeSnapshot(binding.worktreeRoot, relPath)
       const exists = snap.status === 'ok' && snap.exists
       const content = exists ? snap.text : null
-      const meta = metaMap.get(relPath.toLowerCase())
-      const history = this.getFileRevisionHistory(projectId, worktreeId, relPath)
+      const meta = metaMap.get(lowerRel)
+      const history = historyByPath.get(relPath) ?? []
       const pending = history.find((h) => h.state === 'pending_review' || h.state === 'draft')
       const proposalIds = new Set(history.map((h) => h.proposalId))
 
       const linkedCases = cases.filter((c) => {
         const anchorFile = typeof c.anchors.file === 'string' ? c.anchors.file.replaceAll('\\', '/').toLowerCase() : ''
         const anchorPath = typeof c.anchors.path === 'string' ? c.anchors.path.replaceAll('\\', '/').toLowerCase() : ''
-        const lowerRel = relPath.toLowerCase()
         return (
           anchorFile === lowerRel ||
           anchorPath === lowerRel ||
@@ -516,7 +602,7 @@ export class ArchiveService {
       const linkedCaseIds = new Set(linkedCases.map((c) => c.caseId))
       const linkedPrecedents = precedents.filter(
         (p) =>
-          p.targetObject.toLowerCase() === relPath.toLowerCase() ||
+          p.targetObject.toLowerCase() === lowerRel ||
           p.caseIds.some((cid) => linkedCaseIds.has(cid)),
       )
 
@@ -526,8 +612,8 @@ export class ArchiveService {
         title: meta?.title || defaultTitleFromContentOrPath(relPath, content),
         description: meta?.description ?? '',
         exists,
-        protected: protectedSet.has(relPath.toLowerCase()),
-        inSpecFiles: specSet.has(relPath.toLowerCase()),
+        protected: protectedSet.has(lowerRel),
+        inSpecFiles: specSet.has(lowerRel),
         trackedByProposals: history.length > 0,
         sha256: exists ? snap.sha256 : null,
         lineCount: content !== null ? content.split(/\r?\n/).length : 0,
@@ -553,12 +639,13 @@ export class ArchiveService {
   getDocumentDetail(
     binding: { readonly projectRoot: string; readonly worktreeRoot: string },
     rawPath: string,
+    preloadedOverview?: ArchiveOverviewResult,
   ): ArchiveDocumentDetail | null {
     const norm = normalizeWorktreeRelativePath(rawPath)
     if (!norm.ok) return null
     const relPath = norm.relPath
 
-    const overview = this.listArchives(binding)
+    const overview = preloadedOverview ?? this.listArchives(binding)
     const { projectId, worktreeId } = resolveBindingIds(binding)
     const snap = captureWorktreeSnapshot(binding.worktreeRoot, relPath)
     if (snap.status === 'unsupported') return null

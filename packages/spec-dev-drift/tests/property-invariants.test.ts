@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createUnifiedDiff, parseUnifiedDiffHunks } from '../src/proposals/diff.ts'
+import { countUnifiedDiffHunks, createUnifiedDiff, parseUnifiedDiffHunks } from '../src/proposals/diff.ts'
 import { reconstructSelectedFileText } from '../src/proposals/hunk-review.ts'
 import type { ReviewFileView } from '../src/proposals/service.ts'
+import { parseMarkdownOutline } from '../src/archives/service.ts'
 import {
   anchorReviewText,
   createReviewTextIndex,
@@ -184,4 +185,53 @@ test('property (regression): split-diff selection stream rejects any mixed-side 
     ]),
     false,
   )
+})
+
+test('property: zero-allocation countUnifiedDiffHunks matches parseUnifiedDiffHunks.length on 200 random diffs', () => {
+  const rng = makeRng(0x9e3779b9)
+  for (let trial = 0; trial < 200; trial += 1) {
+    const before = randomDoc(rng, 24)
+    const after = randomDoc(rng, 24)
+    const diff = createUnifiedDiff('specs/count.md', before, after, trial % 4)
+    assert.equal(
+      countUnifiedDiffHunks(diff.patch),
+      parseUnifiedDiffHunks(diff.patch).length,
+      `Trial ${trial}: fast hunk counter diverged from full parser`,
+    )
+  }
+})
+
+test('property (regression): parseMarkdownOutline ignores headings inside nested/mismatched CommonMark code fences', () => {
+  const rng = makeRng(0x7f4a7c15)
+  for (let trial = 0; trial < 150; trial += 1) {
+    const lines: string[] = []
+    const expected: Array<{ heading: string; level: number; line: number }> = []
+    const sections = 2 + Math.floor(rng() * 5)
+    for (let s = 0; s < sections; s += 1) {
+      const level = 1 + Math.floor(rng() * 4)
+      const heading = `Section ${trial}-${s}`
+      lines.push(`${'#'.repeat(level)} ${heading}`)
+      expected.push({ heading, level, line: lines.length })
+
+      if (rng() < 0.7) {
+        const useTilde = rng() < 0.5
+        const openLen = 3 + Math.floor(rng() * 2)
+        const ch = useTilde ? '~' : '`'
+        const other = useTilde ? '`' : '~'
+        lines.push(`${ch.repeat(openLen)}md`)
+        lines.push(`${other.repeat(3)}`)
+        if (openLen === 4) lines.push(`${ch.repeat(3)}`)
+        lines.push('# Fake Heading Inside Fence')
+        lines.push(`## Another Fake Heading ${s}`)
+        lines.push(`${ch.repeat(openLen)}`)
+      }
+    }
+    const eol = trial % 3 === 0 ? '\r\n' : '\n'
+    const outline = parseMarkdownOutline(lines.join(eol))
+    assert.deepEqual(
+      outline.map((o) => ({ heading: o.heading, level: o.level, line: o.line })),
+      expected,
+      `Trial ${trial}: outline leaked fenced headings or miscomputed line numbers`,
+    )
+  }
 })

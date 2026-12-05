@@ -5,7 +5,6 @@ import { registerSddCommand } from './commands.ts'
 import { registerAutoDispatch } from './dispatch.ts'
 import { resolveHostService, type DshPluginContext } from './dsh-types.ts'
 import { registerCodeRulerHttpApi } from './http-api.ts'
-import { M0DiagnosticsController } from './m0-diagnostics.ts'
 import { registerSddTools } from './tools.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
@@ -14,7 +13,6 @@ export const inject = ['commands'] as const
 
 export function apply(ctx: DshPluginContext): void {
   let storage: StateDatabase | null = null
-  let diagnostics: M0DiagnosticsController | null = null
   const approval = new TrustedApprovalAdapter()
   const fallbackDisposers: Array<() => void> = []
 
@@ -33,10 +31,6 @@ export function apply(ctx: DshPluginContext): void {
       } catch {
         // Ignore disposer errors during host teardown.
       }
-    }
-    if (diagnostics) {
-      diagnostics.close()
-      diagnostics = null
     }
     if (storage) {
       storage.close()
@@ -82,21 +76,4 @@ export function apply(ctx: DshPluginContext): void {
 
   // 6. Mount authenticated HTTP routes (/code-ruler/state, /code-ruler/analytics, ...)
   fallbackDisposers.push(registerCodeRulerHttpApi(ctx, getStorage))
-
-  // 7. Gate M0 diagnostics command behind explicit environment flag
-  if (process.env.SDD_M0_DIAGNOSTICS === '1') {
-    fallbackDisposers.push(
-      ctx.commands.register({
-        name: 'sdd-m0-store',
-        description: 'M0 持久化、可信确认与只读审计诊断（仅在 SDD_M0_DIAGNOSTICS=1 时启用）。',
-        input: { hint: 'selftest | crash-after-decision | crash-after-file | recover | status | auth-demo | auth-demo-stale | drift-audit-probe' },
-        handler: (invocation) => {
-          if (!diagnostics) {
-            diagnostics = new M0DiagnosticsController()
-          }
-          return diagnostics.handleInvocation(ctx, invocation)
-        },
-      }),
-    )
-  }
 }
