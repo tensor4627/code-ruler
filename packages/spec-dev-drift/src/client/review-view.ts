@@ -16,7 +16,7 @@ import { useReviewAnnotations } from './review-annotations.ts'
 import { ReviewDiscussionDrawer } from './review-question-pane.ts'
 import { useReviewReplacementMotion } from './review-replacement-motion.ts'
 import { createReviewTextIndex, renderReviewSourceText, type ReviewTextMark } from './review-text-anchors.ts'
-import { formatIsoShort, Fragment, h, React, type ClientContext } from './runtime.ts'
+import { formatIsoShort, h, React, type ClientContext } from './runtime.ts'
 
 export interface ReviewViewProps {
   readonly ctx: ClientContext

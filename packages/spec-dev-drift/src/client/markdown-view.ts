@@ -156,15 +156,16 @@ export function SafeMarkdownView({
 }) {
   const blocks = React.useMemo(() => {
     try {
-      const tokens = lexer(source, { gfm: true })
+      const normalized = source.replace(/\r\n?/g, '\n')
+      const tokens = lexer(normalized, { gfm: true })
       const result: Array<{ readonly token: MarkedToken; readonly startLine: number }> = []
       let offset = 0
       let lineNumber = 1
       for (const raw of tokens) {
         const token = raw as MarkedToken
-        const start = source.indexOf(token.raw, offset)
+        const start = normalized.indexOf(token.raw, offset)
         const startLine =
-          lineNumber + (start < 0 ? 0 : (source.slice(offset, start).match(/\n/g)?.length ?? 0))
+          lineNumber + (start < 0 ? 0 : (normalized.slice(offset, start).match(/\n/g)?.length ?? 0))
         if (start !== -1) {
           offset = start + token.raw.length
           lineNumber = startLine + (token.raw.match(/\n/g)?.length ?? 0)

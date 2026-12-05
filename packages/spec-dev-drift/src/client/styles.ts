@@ -1226,22 +1226,6 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
   }
 }
 
-/* Smooth File Card Collapse */
-.cr-collapse-body {
-  display: grid;
-  grid-template-rows: 1fr;
-  transition: grid-template-rows var(--cr-dur-base) var(--cr-ease), opacity var(--cr-dur-fast) var(--cr-ease);
-}
-.cr-collapse-body.is-collapsed {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  pointer-events: none;
-}
-.cr-collapse-inner {
-  min-height: 0;
-  overflow: hidden;
-}
-
 /* Word Track-Changes Hunk Cards */
 .cr-file-card {
   border: 1px solid var(--cr-border);

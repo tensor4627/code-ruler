@@ -24,7 +24,7 @@ import {
 } from './icons.ts'
 import { isMarkdownReviewPath } from './markdown-revision-preview.ts'
 import { SafeMarkdownView } from './markdown-view.ts'
-import { formatIsoShort, Fragment, h, isPrimarySubmitShortcut, primaryModifierLabel, React, type ClientContext } from './runtime.ts'
+import { formatIsoShort, h, isPrimarySubmitShortcut, primaryModifierLabel, React, type ClientContext } from './runtime.ts'
 import { SegmentedControl } from './segmented-control.ts'
 
 export interface ArchivesViewProps {
@@ -905,7 +905,9 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                               title: item.heading,
                               onClick: () => {
                                 setHighlightLine(item.line)
-                                const el = typeof document !== 'undefined' ? document.getElementById(`cr-doc-line-${item.line}`) : null
+                                const el =
+                                  archiveMainRef.current?.querySelector<HTMLElement>(`#cr-doc-line-${item.line}`) ??
+                                  (typeof document !== 'undefined' ? document.getElementById(`cr-doc-line-${item.line}`) : null)
                                 el?.scrollIntoView({
                                   behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
                                   block: 'center',
