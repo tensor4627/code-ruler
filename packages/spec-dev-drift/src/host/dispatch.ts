@@ -71,40 +71,28 @@ function renderRootDirective(db: StateDatabase, projectRoot: string): string {
 
   const cfgRes = loadProjectConfig(projectRoot)
   const auditOn = cfgRes.ok && cfgRes.configured ? cfgRes.config.auditOn : prefs.auditOn
-  const lines = [
-    '# CodeRuler 自动角色派发已启用',
-    '请根据当前任务性质，使用 `sdd_dispatch` 工具自动委派给对应角色子代理，避免在主会话中直接堆积细节：',
-    `- **仅局部修 bug（不改规范/公开契约/权限边界）**：\`sdd_dispatch(role="dev", mode="role", ...)\`（最多并行 ${prefs.maxParallelDev} 个互不重叠文件范围的 Dev 子代理）。`,
-    '- **需要新增或变更行为 / 规范条款**：先派 `sdd_dispatch(role="spec", mode="role", ...)` 起草最小提案（`sdd_propose` + `sdd_request_review`），提醒用户用 `/sdd review` 审批应用后再派 `dev` 实现。',
-    `- **独立审计 / 契约偏差核查 / 触发 auditOn ([${auditOn.join(', ') || 'none'}])**：派 \`sdd_dispatch(role="drift", mode="role", ...)\`（在隔离只读预设 \`sdd-drift-readonly\` 下运行）。`,
-    `- **模型配置摘要**：Spec=${formatRoleSummary('primary', settings.getEffectiveOverrides(projectRoot, 'spec'))} | Dev=${formatRoleSummary('primary', settings.getEffectiveOverrides(projectRoot, 'dev'))} | Drift=${formatRoleSummary('primary', settings.getEffectiveOverrides(projectRoot, 'drift'))}；下级子代理=${prefs.allowRoleSubagents ? '允许（2层）' : '已关闭（1层）'}。`,
-  ]
-  return lines.join('\n')
+  return [
+    '# CodeRuler 自动派发',
+    `- 契约内局部修复 → \`sdd_dispatch(role="dev")\`（并行上限 ${prefs.maxParallelDev}，文件边界不重叠）`,
+    '- 行为/规范变更 → `sdd_dispatch(role="spec")` 起草提案，待人工 `/sdd review` 应用后再派 `dev`',
+    `- 独立审计 / 命中 auditOn([${auditOn.join(', ') || 'none'}]) → \`sdd_dispatch(role="drift")\``,
+    `- 路由：Spec=${formatRoleSummary('p', settings.getEffectiveOverrides(projectRoot, 'spec'))} | Dev=${formatRoleSummary('p', settings.getEffectiveOverrides(projectRoot, 'dev'))} | Drift=${formatRoleSummary('p', settings.getEffectiveOverrides(projectRoot, 'drift'))} | 下级=${prefs.allowRoleSubagents ? '2层' : '1层'}`,
+  ].join('\n')
 }
 
 function renderRoleDirective(db: StateDatabase, role: SddRole, tier: 'primary' | 'helper', projectRoot: string): string {
   const settings = new RoleSettingsService(db)
   const prefs = settings.getRuntimePreferences()
   if (role === 'drift') {
-    return [
-      '# CodeRuler 角色身份：Drift（独立只读审计）',
-      '请严格遵循 `sdd-drift` 与 `GOVERNANCE.md`，仅基于只读证据与 `sdd_status` / `sdd_query_cases` / `sdd_submit_audit` 输出带行号锚点的审计报告。禁止修改工作区文件或派生子代理。',
-    ].join('\n')
+    return '# CodeRuler Role: Drift（只读审计）\n遵循 `sdd-drift` 与 `GOVERNANCE.md`，输出带行号锚点的审计结论。'
   }
   if (tier === 'helper') {
-    return [
-      `# CodeRuler 下级子代理（归属角色：${role}）`,
-      '请聚焦父角色分配的最小职责边界完成研究或实现，勿擅自超越文件范围，完成后直接返回可核查结果与验证输出。',
-    ].join('\n')
+    return `# CodeRuler Helper（归属 ${role}）\n仅在父角色指定文件边界内完成子任务并返回可核查结果。`
   }
-  const helperSummary = prefs.allowRoleSubagents
-    ? `如任务可拆分为独立的调研或文件互不重叠的子模块，可调用 \`sdd_dispatch(role="${role}", mode="helper", ...)\` 派生下级子代理（模型：${formatRoleSummary('helper', settings.getEffectiveSubagentOverrides(projectRoot, role))}）。`
-    : '当前配置已关闭角色下级子代理派生，请在当前角色会话内直接完成工作。'
-  return [
-    `# CodeRuler 角色身份：${role === 'spec' ? 'Spec（规范起草）' : 'Dev（开发实施）'}`,
-    `请先加载并遵循内置技能 \`sdd-${role}\` 与共享治理规程 \`GOVERNANCE.md\`。`,
-    helperSummary,
-  ].join('\n')
+  const helperHint = prefs.allowRoleSubagents
+    ? `可按需 \`sdd_dispatch(role="${role}", mode="helper")\`（${formatRoleSummary('h', settings.getEffectiveSubagentOverrides(projectRoot, role))}）。`
+    : '下级派生已关闭，请直接完成。'
+  return `# CodeRuler Role: ${role}\n加载并遵循 \`sdd-${role}\` 与 \`GOVERNANCE.md\`。${helperHint}`
 }
 
 function buildRolePrompt(
@@ -115,15 +103,11 @@ function buildRolePrompt(
   auditOn: readonly string[],
   allowRoleSubagents: boolean,
 ): string {
-  const header =
+  const meta =
     tier === 'helper'
-      ? `[CodeRuler 下级子代理 · 归属 ${role}]\n工作区: ${projectRoot}\n请完成以下限定范围内的子任务，并汇报可复查证据与结果。`
-      : role === 'spec'
-        ? `[CodeRuler Spec 角色]\n工作区: ${projectRoot}\n请遵循内置技能 sdd-spec 与 GOVERNANCE.md。使用 sdd_propose / sdd_request_review 起草提案，不要直接修改受保护的正式规范。auditOn=${JSON.stringify(auditOn)}；${allowRoleSubagents ? '可按需调用 sdd_dispatch(role="spec", mode="helper") 派生下级子代理。' : '请直接在本会话完成。'}`
-        : role === 'dev'
-          ? `[CodeRuler Dev 角色]\n工作区: ${projectRoot}\n请遵循内置技能 sdd-dev 与 GOVERNANCE.md。在既定契约与文件边界内实施并验证；发现契约缺失请记录或交 Spec；${allowRoleSubagents ? '文件互不重叠时可调用 sdd_dispatch(role="dev", mode="helper") 派生下级子代理。' : '请直接在本会话完成。'}`
-          : `[CodeRuler Drift 独立只读审计]\n工作区: ${projectRoot}\n请遵循内置技能 sdd-drift 与 GOVERNANCE.md。你处于只读隔离预设中，仅可使用 read/glob/grep 与 sdd_status/sdd_query_cases/sdd_submit_audit 提交审计结论。`
-  return `${header}\n\n---\n\n${userPrompt}`
+      ? `[CodeRuler helper/${role}] cwd=${projectRoot}`
+      : `[CodeRuler ${role}] cwd=${projectRoot} auditOn=${JSON.stringify(auditOn)} helpers=${allowRoleSubagents ? 'on' : 'off'}`
+  return `${meta}\n\n${userPrompt}`
 }
 
 export function registerAutoDispatch(
