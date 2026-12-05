@@ -11,9 +11,12 @@ function safeLink(href: string): string | undefined {
   }
 }
 
+let entityDecoder: HTMLTextAreaElement | null = null
+
 function decodeEntities(text: string): string {
   if (!text.includes('&') || typeof document === 'undefined') return text
-  const decoder = document.createElement('textarea')
+  entityDecoder ??= document.createElement('textarea')
+  const decoder = entityDecoder
   return text.replace(/&(?:#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]*);/gi, (ref) => {
     decoder.innerHTML = ref
     return decoder.value

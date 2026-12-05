@@ -22,7 +22,7 @@ export interface UnifiedDiffResult {
   readonly patch: string
 }
 
-function splitLinesRaw(text: string): string[] {
+export function splitLinesRaw(text: string): string[] {
   if (text.length === 0) return []
   const lines: string[] = []
   let start = 0

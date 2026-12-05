@@ -121,6 +121,25 @@ function readLeafSelection(range: Range, leaf: HTMLElement) {
   }
 }
 
+export function hasUniformSelectionStream(
+  pieces: readonly { readonly filePath?: string; readonly side?: string }[],
+): boolean {
+  const first = pieces[0]
+  if (!first || (first.side !== 'old' && first.side !== 'new') || !first.filePath) return false
+  return pieces.every((piece) => piece.filePath === first.filePath && piece.side === first.side)
+}
+
+function collectCandidateLeaves(scope: HTMLElement, range: Range): HTMLElement[] {
+  const ancestor = range.commonAncestorContainer
+  const ancestorEl = ancestor instanceof HTMLElement ? ancestor : ancestor.parentElement
+  if (ancestorEl && scope.contains(ancestorEl)) {
+    const singleLeaf = ancestorEl.closest<HTMLElement>(SELECTABLE_TEXT)
+    if (singleLeaf && scope.contains(singleLeaf)) return [singleLeaf]
+    return Array.from(ancestorEl.querySelectorAll<HTMLElement>(SELECTABLE_TEXT))
+  }
+  return Array.from(scope.querySelectorAll<HTMLElement>(SELECTABLE_TEXT))
+}
+
 export function readReviewTextSelection(scope: HTMLElement, files: readonly ReviewFileDto[]): {
   readonly anchor: ReviewTextAnchor
   readonly rect: DOMRect
@@ -130,21 +149,21 @@ export function readReviewTextSelection(scope: HTMLElement, files: readonly Revi
   const range = selection.getRangeAt(0)
   if (!scope.contains(range.startContainer) || !scope.contains(range.endContainer)) return null
 
-  const pieces = Array.from(scope.querySelectorAll<HTMLElement>(SELECTABLE_TEXT), (leaf) => readLeafSelection(range, leaf))
+  const pieces = collectCandidateLeaves(scope, range)
+    .map((leaf) => readLeafSelection(range, leaf))
     .filter((piece) => piece !== null)
+  if (!hasUniformSelectionStream(pieces)) return null
   const first = pieces[0]
-  const last = pieces.at(-1)
-  if (!first || !last || first.filePath !== last.filePath || first.side !== last.side) return null
-  if (first.side !== 'old' && first.side !== 'new') return null
+  const last = pieces[pieces.length - 1]
+  if (!first || !last || (first.side !== 'old' && first.side !== 'new')) return null
   const file = files.find((file) => file.path === first.filePath)
   if (!file) return null
 
   const index = createReviewTextIndex(file, first.side)
   if (first.sourceLine && index.source !== null) {
     // A source diff omits lines between hunks. Never include hidden text in a selection.
-    const selectedSide = pieces.filter((piece) => piece.filePath === first.filePath && piece.side === first.side)
-    for (let i = 1; i < selectedSide.length; i += 1) {
-      if (index.source.slice(selectedSide[i - 1].end, selectedSide[i].start).trim()) return null
+    for (let i = 1; i < pieces.length; i += 1) {
+      if (index.source.slice(pieces[i - 1].end, pieces[i].start).trim()) return null
     }
   }
   const anchor = anchorReviewText(index, first.start, last.end)
@@ -156,11 +175,23 @@ export function readReviewTextSelection(scope: HTMLElement, files: readonly Revi
   return { anchor, rect }
 }
 
+const marksBySideCache = new WeakMap<readonly ReviewTextMark[], WeakMap<ReviewTextIndex, readonly ReviewTextMark[]>>()
+
 export function reviewMarksForSide(index: ReviewTextIndex, marks: readonly ReviewTextMark[]): ReviewTextMark[] {
-  if (index.source === null) return []
+  if (index.source === null || marks.length === 0) return []
+  let byIndex = marksBySideCache.get(marks)
+  if (!byIndex) {
+    byIndex = new WeakMap()
+    marksBySideCache.set(marks, byIndex)
+  }
+  const cached = byIndex.get(index)
+  if (cached) return [...cached]
+
   const source = index.source
-  return marks.filter((mark) => mark.filePath === index.file.path && mark.lineSide === index.side
+  const matched = marks.filter((mark) => mark.filePath === index.file.path && mark.lineSide === index.side
     && source.slice(mark.startOffset, mark.endOffset) === mark.quote)
+  byIndex.set(index, matched)
+  return [...matched]
 }
 
 interface MarkSpan {
@@ -261,14 +292,23 @@ export function renderReviewSourceText(
   const start = index.lineStarts[lineNumber - 1]
   const value = text.replace(/\r$/, '')
   if (start === undefined || !value || !index.source.startsWith(value, start)) return text || ' '
+  const end = start + value.length
 
-  const current = reviewMarksForSide(index, marks)
-  const alternateStart = alternateLineNumber ? alternateIndex?.lineStarts[alternateLineNumber - 1] : undefined
-  if (alternateIndex && alternateStart !== undefined) {
-    const delta = start - alternateStart
-    for (const mark of reviewMarksForSide(alternateIndex, marks)) {
-      current.push({ ...mark, startOffset: mark.startOffset + delta, endOffset: mark.endOffset + delta })
+  const lineMarks: ReviewTextMark[] = []
+  if (marks.length > 0) {
+    for (const mark of reviewMarksForSide(index, marks)) {
+      if (mark.endOffset > start && mark.startOffset < end) lineMarks.push(mark)
+    }
+    const alternateStart = alternateLineNumber ? alternateIndex?.lineStarts[alternateLineNumber - 1] : undefined
+    if (alternateIndex && alternateStart !== undefined) {
+      const alternateEnd = alternateStart + value.length
+      const delta = start - alternateStart
+      for (const mark of reviewMarksForSide(alternateIndex, marks)) {
+        if (mark.endOffset > alternateStart && mark.startOffset < alternateEnd) {
+          lineMarks.push({ ...mark, startOffset: mark.startOffset + delta, endOffset: mark.endOffset + delta })
+        }
+      }
     }
   }
-  return renderLocatedReviewText({ index, value, positions: start, marks: current, sourceLine: true })
+  return renderLocatedReviewText({ index, value, positions: start, marks: lineMarks, sourceLine: true })
 }

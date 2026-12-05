@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { StateDatabase, RevisionState } from '../storage/db.ts'
 import { ApplyService, type ApplyResult } from './apply.ts'
 import { isWellFormedReviewText, normalizeReviewText, reviewTextLine } from './annotation-range.ts'
+import { splitLinesRaw } from './diff.ts'
 import {
   ProposalService,
   type DecideResult,
@@ -124,21 +125,6 @@ export type ReturnReviewResult =
       readonly message: string
     }
 
-function splitLinesRaw(text: string): string[] {
-  if (text.length === 0) return []
-  const lines: string[] = []
-  let start = 0
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) {
-      lines.push(text.slice(start, i + 1))
-      start = i + 1
-    }
-  }
-  if (start < text.length) {
-    lines.push(text.slice(start))
-  }
-  return lines
-}
 
 /**
  * Reconstruct the exact resulting text for a single proposal file when only
@@ -332,6 +318,19 @@ export class HunkReviewService {
       short_code: string
     }>
 
+    const countRows = this.storage
+      .stmt(
+        `SELECT proposal_id, revision, COUNT(*) AS cnt
+         FROM review_annotations
+         WHERE project_id = ? AND worktree_id = ? AND status = 'open'
+         GROUP BY proposal_id, revision`,
+      )
+      .all(projectId, worktreeId) as Array<{ proposal_id: string; revision: number; cnt: number }>
+    const openCountByRev = new Map<string, number>()
+    for (const cr of countRows) {
+      openCountByRev.set(`${cr.proposal_id}@${cr.revision}`, Number(cr.cnt))
+    }
+
     return rows.map((row) => {
       const revView = this.proposals.getReview({
         ...binding,
@@ -342,13 +341,6 @@ export class HunkReviewService {
       const hunkCount = revView
         ? revView.files.reduce((sum, f) => sum + Math.max(1, f.hunks.length), 0)
         : 0
-      const countRow = this.storage
-        .stmt(
-          `SELECT COUNT(*) AS cnt
-           FROM review_annotations
-           WHERE project_id = ? AND worktree_id = ? AND proposal_id = ? AND revision = ? AND status = 'open'`,
-        )
-        .get(projectId, worktreeId, row.proposal_id, row.current_revision) as { cnt: number } | undefined
 
       return {
         proposalId: row.proposal_id,
@@ -359,7 +351,7 @@ export class HunkReviewService {
         shortCode: row.short_code,
         fileCount,
         hunkCount,
-        openAnnotationCount: Number(countRow?.cnt ?? 0),
+        openAnnotationCount: openCountByRev.get(`${row.proposal_id}@${row.current_revision}`) ?? 0,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       }

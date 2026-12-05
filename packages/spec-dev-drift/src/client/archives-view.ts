@@ -463,35 +463,47 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   }
 
   const q = search.trim().toLowerCase()
-  const filteredDocs = (data?.documents ?? []).filter((d: ArchiveDocSummaryDto) => {
-    if (filterCat === 'precedents') return false
-    if (filterCat !== 'all' && d.category !== filterCat) return false
-    if (!q) return true
-    return (
-      d.path.toLowerCase().includes(q) ||
-      d.title.toLowerCase().includes(q) ||
-      CATEGORY_LABELS[d.category].includes(q)
-    )
-  })
+  const filteredDocs = React.useMemo(
+    () =>
+      (data?.documents ?? []).filter((d: ArchiveDocSummaryDto) => {
+        if (filterCat === 'precedents') return false
+        if (filterCat !== 'all' && d.category !== filterCat) return false
+        if (!q) return true
+        return (
+          d.path.toLowerCase().includes(q) ||
+          d.title.toLowerCase().includes(q) ||
+          CATEGORY_LABELS[d.category].includes(q)
+        )
+      }),
+    [data?.documents, filterCat, q],
+  )
   const showStructuredCases = filterCat === 'all' || filterCat === 'precedents'
-  const filteredPrecedents = showStructuredCases
-    ? (data?.precedents ?? []).filter(
-        (p) =>
-          !q ||
-          p.precedentId.toLowerCase().includes(q) ||
-          p.rulingText.toLowerCase().includes(q) ||
-          p.targetObject.toLowerCase().includes(q),
-      )
-    : []
-  const filteredCases = showStructuredCases
-    ? (data?.cases ?? []).filter(
-        (c) =>
-          !q ||
-          c.caseId.toLowerCase().includes(q) ||
-          c.intent.toLowerCase().includes(q) ||
-          c.diffRef.toLowerCase().includes(q),
-      )
-    : []
+  const filteredPrecedents = React.useMemo(
+    () =>
+      showStructuredCases
+        ? (data?.precedents ?? []).filter(
+            (p) =>
+              !q ||
+              p.precedentId.toLowerCase().includes(q) ||
+              p.rulingText.toLowerCase().includes(q) ||
+              p.targetObject.toLowerCase().includes(q),
+          )
+        : [],
+    [showStructuredCases, data?.precedents, q],
+  )
+  const filteredCases = React.useMemo(
+    () =>
+      showStructuredCases
+        ? (data?.cases ?? []).filter(
+            (c) =>
+              !q ||
+              c.caseId.toLowerCase().includes(q) ||
+              c.intent.toLowerCase().includes(q) ||
+              c.diffRef.toLowerCase().includes(q),
+          )
+        : [],
+    [showStructuredCases, data?.cases, q],
+  )
 
   const activePrecedent: ArchivePrecedentDto | null =
     selection?.kind === 'precedent'
@@ -502,9 +514,10 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       ? (data?.cases ?? []).find((c) => c.caseId === selection.caseId) ?? null
       : null
 
-  const docLines = activeDoc?.content !== null && activeDoc?.content !== undefined
-    ? activeDoc.content.split(/\r?\n/)
-    : []
+  const docLines = React.useMemo(
+    () => (activeDoc?.content !== null && activeDoc?.content !== undefined ? activeDoc.content.split(/\r?\n/) : []),
+    [activeDoc?.content],
+  )
 
   const totalEntries = (data?.documents.length ?? 0) + (data?.precedents.length ?? 0) + (data?.cases.length ?? 0)
   const totalPrecedentAndCases = (data?.precedents.length ?? 0) + (data?.cases.length ?? 0)

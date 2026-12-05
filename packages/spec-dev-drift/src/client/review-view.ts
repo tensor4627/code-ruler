@@ -403,7 +403,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
     onError: reportAnnotationError,
     enabled: isDecidable && !busy,
   })
-  const marks: ReviewTextMark[] = inline.entries.flatMap((item) => (
+  const marks = React.useMemo<ReviewTextMark[]>(() => inline.entries.flatMap((item) => (
     !item.unmatched && item.lineNumber !== null && (item.lineSide === 'old' || item.lineSide === 'new') &&
       item.startOffset != null && item.endOffset != null
       ? [{
@@ -422,9 +422,12 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
           quote: item.quote ?? '',
         }]
       : []
-  ))
-  const legacyAnnotations = inline.entries.filter((item) => item.startOffset == null || item.unmatched || item.error)
-  const allKeys = activeReview ? collectAllHunkKeys(activeReview) : new Set<string>()
+  )), [inline.entries])
+  const legacyAnnotations = React.useMemo(
+    () => inline.entries.filter((item) => item.startOffset == null || item.unmatched || item.error),
+    [inline.entries],
+  )
+  const allKeys = React.useMemo(() => (activeReview ? collectAllHunkKeys(activeReview) : new Set<string>()), [activeReview])
   const selectedCount = [...selectedKeys].filter((key) => allKeys.has(key)).length
   const totalCount = allKeys.size
   const allSelected = totalCount > 0 && selectedCount === totalCount
