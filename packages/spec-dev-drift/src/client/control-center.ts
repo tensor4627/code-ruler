@@ -407,28 +407,27 @@ function TokenAnalyticsSection() {
   const [loading, setLoading] = React.useState(true)
   const [confirmClear, setConfirmClear] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
+  const latestRequest = React.useRef(0)
 
-  const load = React.useCallback((r: 'all' | '7d' | '24h', proj: string, silent = false) => {
-    if (!silent) setLoading(true)
+  const load = React.useCallback(async (r: 'all' | '7d' | '24h', proj: string) => {
+    const request = ++latestRequest.current
+    setLoading(true)
     setError(null)
-    void fetchUsageAnalytics(r, proj || undefined)
-      .then((res) => setSummary(res))
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => {
-        if (!silent) setLoading(false)
-      })
+    try {
+      const result = await fetchUsageAnalytics(r, proj || undefined)
+      if (request === latestRequest.current) setSummary(result)
+    } catch (err) {
+      if (request === latestRequest.current) setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (request === latestRequest.current) setLoading(false)
+    }
   }, [])
 
   React.useEffect(() => {
-    load(range, projectIdFilter)
-  }, [range, projectIdFilter, load])
-
-  React.useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') load(range, projectIdFilter, true)
+    void load(range, projectIdFilter)
+    return () => {
+      latestRequest.current += 1
     }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
   }, [range, projectIdFilter, load])
 
   const handleClear = () => {
@@ -482,6 +481,16 @@ function TokenAnalyticsSection() {
       h(
         'div',
         { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'cr-btn cr-btn-xs',
+            'aria-busy': loading,
+            onClick: () => void load(range, projectIdFilter),
+          },
+          loading ? '刷新中…' : '刷新统计',
+        ),
         confirmClear
           ? h(
               Fragment,
@@ -507,11 +516,11 @@ function TokenAnalyticsSection() {
     error &&
       h(
         'div',
-        { className: 'cr-card', style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+        { className: 'cr-card', role: 'alert', style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
         h('span', null, `加载统计失败：${error}`),
-        h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => load(range, projectIdFilter) }, '重试'),
+        h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void load(range, projectIdFilter) }, '重试'),
       ),
-    loading && !summary &&
+    loading && !summary && !error &&
       h(
         'div',
         { className: 'cr-grid-4', style: { marginBottom: '12px' } },
@@ -766,16 +775,36 @@ const CONTROL_PAGES = [
 
 type ControlPage = (typeof CONTROL_PAGES)[number]['value']
 
-export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
+function useControlPlaneState() {
   const [snap, setSnap] = React.useState(getSharedStateSnapshot)
+  React.useEffect(() => {
+    const unsubscribe = subscribeSharedState(() => setSnap(getSharedStateSnapshot()))
+    const current = getSharedStateSnapshot()
+    setSnap(current)
+    if (current.state && !current.loading) void refreshSharedState()
+    return unsubscribe
+  }, [])
+  return snap
+}
+
+function renderConnectionError(error: string) {
+  return h(
+    'div',
+    {
+      className: 'cr-card',
+      role: 'alert',
+      style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+    },
+    h('span', null, `连接服务异常：${error}`),
+    h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void refreshSharedState() }, '重试'),
+  )
+}
+
+export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
+  const snap = useControlPlaneState()
   const [activeTab, setActiveTab] = React.useState<ControlPage>('config')
   const [saving, setSaving] = React.useState(false)
   const [saveNotice, setSaveNotice] = React.useState<{ readonly text: string; readonly isError: boolean } | null>(null)
-
-  React.useEffect(() => {
-    void refreshSharedState()
-    return subscribeSharedState(() => setSnap(getSharedStateSnapshot()))
-  }, [])
 
   React.useEffect(() => {
     if (!saveNotice || saveNotice.isError) return
@@ -800,6 +829,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
   const reviewBindingSessionId = ctx && activeTab === 'reviews' ? resolveClientSelectedSessionId(ctx) : undefined
   const visiblePages = ctx ? CONTROL_PAGES : CONTROL_PAGES.slice(0, 2)
   const showEmbeddedView = !!(snap.state && ctx && (activeTab === 'reviews' || activeTab === 'archives'))
+  const connectionError = !snap.loading && snap.error
 
   return h(
     'div',
@@ -816,22 +846,18 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
-        'div',
-        { className: 'cr-tabs', role: 'tablist', 'aria-label': 'CodeRuler 视图切换' },
-        visiblePages.map(({ value, label }) =>
-          h(
-            'button',
-            {
-              key: value,
-              type: 'button',
-              role: 'tab',
-              'aria-selected': activeTab === value,
-              className: `cr-tab${activeTab === value ? ' is-active' : ''}`,
-              onClick: () => setActiveTab(value),
-            },
-            label,
-          ),
-        ),
+        'select',
+        {
+          className: 'cr-select',
+          'aria-label': 'CodeRuler 页面',
+          style: { maxWidth: '100%' },
+          value: activeTab,
+          onChange: (event: { currentTarget: HTMLSelectElement }) => {
+            const selected = visiblePages.find(({ value }) => value === event.currentTarget.value)
+            if (selected) setActiveTab(selected.value)
+          },
+        },
+        visiblePages.map(({ value, label }) => h('option', { key: value, value }, label)),
       ),
     ),
     h(
@@ -843,10 +869,9 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         'aria-label': 'CodeRuler 页面内容',
         tabIndex: 0,
       },
-      snap.error &&
-        h('div', { className: 'cr-card', style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)' } }, `连接服务异常：${snap.error}`),
+      connectionError && renderConnectionError(connectionError),
       !snap.state
-        ? h(
+        ? !connectionError && h(
             'div',
             { className: 'cr-card', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
             h('div', { className: 'cr-skeleton', style: { width: '32%' } }),
@@ -878,13 +903,9 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
 }
 
 export function CodeRulerBundleConfig() {
-  const [snap, setSnap] = React.useState(getSharedStateSnapshot)
+  const snap = useControlPlaneState()
   const [saving, setSaving] = React.useState(false)
-
-  React.useEffect(() => {
-    void refreshSharedState()
-    return subscribeSharedState(() => setSnap(getSharedStateSnapshot()))
-  }, [])
+  const connectionError = !snap.loading && snap.error
 
   const handleSave = async (payload: Record<string, unknown>) => {
     setSaving(true)
@@ -899,14 +920,19 @@ export function CodeRulerBundleConfig() {
     return h(
       'div',
       { className: 'cr-embed', style: { display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px' } },
-      h('div', { className: 'cr-skeleton', style: { width: '40%' } }),
-      h('div', { className: 'cr-skeleton', style: { width: '85%' } }),
+      connectionError
+        ? renderConnectionError(connectionError)
+        : [
+            h('div', { key: 'heading', className: 'cr-skeleton', style: { width: '40%' } }),
+            h('div', { key: 'body', className: 'cr-skeleton', style: { width: '85%' } }),
+          ],
     )
   }
 
   return h(
     'div',
     { className: 'cr-embed', style: { paddingTop: '6px' } },
+    connectionError && renderConnectionError(connectionError),
     h(RoleConfigSection, { state: snap.state, saving, compact: true, onSave: handleSave }),
   )
 }

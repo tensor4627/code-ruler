@@ -6,6 +6,7 @@ import {
   sendPromptToSession,
   type ArchiveCaseDto,
   type ArchiveCategoryDto,
+  type ArchiveDocDetailDto,
   type ArchiveDocSummaryDto,
   type ArchiveOutlineDto,
   type ArchivePrecedentDto,
@@ -78,50 +79,78 @@ function caseEventLabel(eventType: string): string {
   }
 }
 
-function historyStateLabel(state: string, applyStatus?: string | null): string {
-  const base =
-    state === 'applied'
-      ? '已生效'
-      : state === 'approved'
-        ? '已批准'
-        : state === 'pending_review'
-          ? '待审阅'
-          : state === 'returned'
-            ? '已退回'
-            : state === 'rejected'
-              ? '已拒绝'
-              : state === 'draft'
-                ? '草稿'
-                : state
-  if (!applyStatus || applyStatus === state) return base
-  if (applyStatus === 'applied' || applyStatus === 'committed') return '已生效'
-  if (applyStatus === 'conflict' || applyStatus === 'failed') return `${base} · 冲突`
-  return base
+function archiveRevisionLabel(state: string): string {
+  switch (state) {
+    case 'applied':
+      return '已生效'
+    case 'approved':
+      return '已批准'
+    case 'applying':
+      return '正在应用'
+    case 'pending_review':
+      return '待审阅'
+    case 'returned':
+      return '已退回'
+    case 'rejected':
+      return '已拒绝'
+    case 'draft':
+      return '草稿'
+    case 'superseded':
+      return '已被新版本取代'
+    case 'baseline_changed':
+      return '基线冲突'
+    default:
+      return state
+  }
 }
 
-function decisionSummary(decision?: string | null, sourceKind?: unknown): string {
-  if (!decision) return '待决策'
-  const label =
-    decision === 'approved' || decision === 'approve'
-      ? '已批准'
-      : decision === 'returned' || decision === 'return'
-        ? '已退回'
-        : decision === 'rejected' || decision === 'reject'
-          ? '已拒绝'
-          : decision
-  const source =
-    sourceKind === 'host_command'
-      ? '宿主确认'
-      : sourceKind === 'ui_review' || sourceKind === 'manual'
-        ? '人工确认'
-        : ''
-  return source ? `${label} · ${source}` : label
+function historyStateLabel(state: string, applyStatus?: string | null): string {
+  if (state === 'apply_conflict' || applyStatus === 'conflict') return '应用冲突'
+  const base = archiveRevisionLabel(state)
+  if (!applyStatus || applyStatus === state) return base
+  if (applyStatus === 'applied' || applyStatus === 'committed') return '已生效'
+  if (applyStatus === 'failed') return `${base} · 应用失败`
+  if (applyStatus === 'applying') return `${base} · 正在应用`
+  return `${base} · ${applyStatus}`
 }
+
+function decisionLabel(decision: string | null): string {
+  switch (decision) {
+    case 'approved':
+    case 'approve':
+      return '已批准'
+    case 'returned':
+    case 'return':
+      return '已退回'
+    case 'rejected':
+    case 'reject':
+      return '已拒绝'
+    default:
+      return decision ?? '待决策'
+  }
+}
+
+function documentEditFields(doc: ArchiveDocDetailDto) {
+  return {
+    title: doc.title,
+    category: doc.category,
+    content: doc.content ?? '',
+    rationale: '',
+    inSpecFiles: doc.inSpecFiles,
+    protected: doc.protected,
+  }
+}
+
+type ArchiveEditFields = ReturnType<typeof documentEditFields>
 
 type SelectedArchiveItem =
   | { readonly kind: 'doc'; readonly path: string }
   | { readonly kind: 'precedent'; readonly precedentId: string }
   | { readonly kind: 'case'; readonly caseId: string }
+
+function selectedDocumentPath(item: SelectedArchiveItem | null): string | undefined {
+  return item?.kind === 'doc' ? item.path : undefined
+}
 
 interface PromptModalState {
   readonly mode: 'ask' | 'revise'
@@ -137,7 +166,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const [filterCat, setFilterCat] = React.useState<'all' | ArchiveCategoryDto | 'precedents'>('all')
   const [search, setSearch] = React.useState('')
   const [selection, setSelection] = React.useState<SelectedArchiveItem | null>(null)
-  const [data, setData] = React.useState<ArchivesResponseDto | null>(null)
+  const [archiveSnapshot, setArchiveSnapshot] = React.useState<{ scope: string; data: ArchivesResponseDto } | null>(null)
   const [loading, setLoading] = React.useState(true)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
@@ -146,12 +175,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const [highlightLine, setHighlightLine] = React.useState<number | null>(null)
   const [tocOpen, setTocOpen] = React.useState(true)
   const [rightTab, setRightTab] = React.useState<'content' | 'edit' | 'history'>('content')
-  const [editTitle, setEditTitle] = React.useState('')
-  const [editCategory, setEditCategory] = React.useState<ArchiveCategoryDto>('software_spec')
-  const [editContent, setEditContent] = React.useState('')
-  const [editRationale, setEditRationale] = React.useState('')
-  const [editInSpecFiles, setEditInSpecFiles] = React.useState(true)
-  const [editProtected, setEditProtected] = React.useState(false)
+  const [editDrafts, setEditDrafts] = React.useState<Record<string, ArchiveEditFields>>({})
 
   const [promptModal, setPromptModal] = React.useState<PromptModalState | null>(null)
   const [promptText, setPromptText] = React.useState('')
@@ -168,54 +192,83 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const [editingRulingText, setEditingRulingText] = React.useState('')
 
   const activeProjectRoot = overrideProjectRoot || detectedCwd || undefined
+  const archiveScope = JSON.stringify([sessionId, activeProjectRoot])
+  const data = archiveSnapshot?.scope === archiveScope ? archiveSnapshot.data : null
+  const activeDoc = selection?.kind === 'doc' && data?.activeDocument?.path === selection.path
+    ? data.activeDocument
+    : null
+  const editKey = activeDoc ? JSON.stringify([data?.projectRoot ?? activeProjectRoot, activeDoc.path]) : null
+  const editDraft = editKey ? editDrafts[editKey] : undefined
+  const editFields = editDraft ?? (activeDoc ? documentEditFields(activeDoc) : null)
+  const archiveView = React.useRef({ scope: archiveScope, selection, editDraft })
+  const mounted = React.useRef(false)
+  const latestRequest = React.useRef(0)
+  const foregroundRequest = React.useRef<number | null>(null)
+  React.useLayoutEffect(() => {
+    archiveView.current.scope = archiveScope
+    archiveView.current.editDraft = editDraft
+  }, [archiveScope, editDraft])
+  const selectItem = React.useCallback((item: SelectedArchiveItem | null) => {
+    archiveView.current.selection = item
+    setSelection(item)
+  }, [])
 
   const loadArchives = React.useCallback(
     async (docPath?: string, silent = false) => {
-      if (!silent) setLoading(true)
-      setError(null)
+      if (!mounted.current || archiveView.current.scope !== archiveScope) return
+      if (silent && foregroundRequest.current !== null) return
+      const requestId = ++latestRequest.current
+      const isCurrent = () => latestRequest.current === requestId && archiveView.current.scope === archiveScope
+      if (!silent) {
+        foregroundRequest.current = requestId
+        setLoading(true)
+        setError(null)
+      }
       try {
         const res = await fetchArchives({
           sessionId,
           projectRoot: activeProjectRoot,
-          path: docPath || undefined,
+          path: docPath,
         })
-        setData(res)
-        if (res.activeDocument) {
-          setEditTitle(res.activeDocument.title)
-          setEditCategory(res.activeDocument.category)
-          setEditContent(res.activeDocument.content ?? '')
-          setEditInSpecFiles(res.activeDocument.inSpecFiles)
-          setEditProtected(res.activeDocument.protected)
-          setSelection((prev) =>
-            prev && (prev.kind === 'precedent' || prev.kind === 'case')
-              ? prev
-              : { kind: 'doc', path: res.activeDocument!.path },
-          )
-        } else if (res.precedents.length > 0) {
-          setSelection((prev) => prev ?? { kind: 'precedent', precedentId: res.precedents[0].precedentId })
+        if (!isCurrent()) return
+        setArchiveSnapshot({ scope: archiveScope, data: res })
+        setError(null)
+        if (!archiveView.current.selection) {
+          if (res.activeDocument) selectItem({ kind: 'doc', path: res.activeDocument.path })
+          else if (res.precedents.length > 0) selectItem({ kind: 'precedent', precedentId: res.precedents[0].precedentId })
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err))
+        if (isCurrent()) setError(err instanceof Error ? err.message : String(err))
       } finally {
-        if (!silent) setLoading(false)
+        if (isCurrent() && foregroundRequest.current === requestId) {
+          foregroundRequest.current = null
+          setLoading(false)
+        }
       }
     },
-    [sessionId, activeProjectRoot],
+    [sessionId, activeProjectRoot, archiveScope, selectItem],
   )
 
   React.useEffect(() => {
-    void loadArchives(selection?.kind === 'doc' ? selection.path : undefined)
-  }, [activeProjectRoot, sessionId])
+    mounted.current = true
+    selectItem(null)
+    void loadArchives()
+    return () => {
+      mounted.current = false
+      latestRequest.current += 1
+      foregroundRequest.current = null
+    }
+  }, [loadArchives, selectItem])
 
   React.useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        void loadArchives(selection?.kind === 'doc' ? selection.path : undefined, true)
+        void loadArchives(selectedDocumentPath(archiveView.current.selection), true)
       }
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [loadArchives, selection])
+  }, [loadArchives])
 
   React.useEffect(() => {
     if (!promptModal && !newDocOpen) return
@@ -228,6 +281,14 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [promptModal, newDocOpen])
+
+  const updateEditFields = (patch: Partial<ArchiveEditFields>) => {
+    if (!editKey || !editFields) return
+    setEditDrafts((drafts) => ({
+      ...drafts,
+      [editKey]: { ...(drafts[editKey] ?? editFields), ...patch },
+    }))
+  }
 
   const openPromptDialog = (cfg: PromptModalState) => {
     setPromptModal(cfg)
@@ -268,34 +329,42 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   }
 
   const handleSaveExistingDoc = async (mode: 'propose' | 'apply_now') => {
-    if (!data?.activeDocument) return
+    if (!activeDoc || !editKey || !editFields) return
     setBusy(true)
     setError(null)
     setNotice(null)
     try {
       await postArchiveSave({
         sessionId,
-        projectRoot: data.projectRoot ?? activeProjectRoot,
-        path: data.activeDocument.path,
-        title: editTitle,
-        category: editCategory,
-        content: editContent,
-        rationale: editRationale.trim() || `在线更新 ${data.activeDocument.path}`,
+        projectRoot: data?.projectRoot ?? activeProjectRoot,
+        path: activeDoc.path,
+        title: editFields.title,
+        category: editFields.category,
+        content: editFields.content,
+        rationale: editFields.rationale.trim() || `在线更新 ${activeDoc.path}`,
         mode,
-        registerInSpecFiles: editInSpecFiles,
-        protectWithApproval: editProtected,
+        registerInSpecFiles: editFields.inSpecFiles,
+        protectWithApproval: editFields.protected,
       })
-      setEditRationale('')
-      setRightTab('content')
+      if (editDraft) {
+        setEditDrafts((drafts) => {
+          if (drafts[editKey] !== editDraft) return drafts
+          const remaining = { ...drafts }
+          delete remaining[editKey]
+          return remaining
+        })
+      }
+      if (archiveView.current.scope !== archiveScope || selectedDocumentPath(archiveView.current.selection) !== activeDoc.path) return
+      if (archiveView.current.editDraft === editDraft) setRightTab('content')
       setNotice({
         text:
           mode === 'propose'
             ? '已提交修订草案，可在「审阅」中查看并批准。'
-            : `已直接更新 ${data.activeDocument.path} 并记入历史。`,
+            : `已直接更新 ${activeDoc.path} 并记入历史。`,
       })
-      await loadArchives(data.activeDocument.path)
+      await loadArchives(activeDoc.path)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (archiveView.current.scope === archiveScope) setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
@@ -319,7 +388,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         protectWithApproval: newProtect,
       })
       setNewDocOpen(false)
-      setSelection({ kind: 'doc', path: res.detail?.path ?? newPath.trim() })
+      if (archiveView.current.scope !== archiveScope) return
+      selectItem({ kind: 'doc', path: res.detail?.path ?? newPath.trim() })
       setNotice({
         text:
           mode === 'propose'
@@ -328,7 +398,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       })
       await loadArchives(res.detail?.path ?? newPath.trim())
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (archiveView.current.scope === archiveScope) setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
@@ -350,9 +420,9 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         ...(rulingText !== undefined ? { rulingText } : {}),
       })
       setEditingPrecedentId(null)
-      await loadArchives(selection?.kind === 'doc' ? selection.path : undefined)
+      await loadArchives(selectedDocumentPath(archiveView.current.selection))
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (archiveView.current.scope === archiveScope) setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
@@ -389,7 +459,6 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       )
     : []
 
-  const activeDoc = selection?.kind === 'doc' ? data?.activeDocument ?? null : null
   const activePrecedent: ArchivePrecedentDto | null =
     selection?.kind === 'precedent'
       ? (data?.precedents ?? []).find((p) => p.precedentId === selection.precedentId) ?? null
@@ -452,7 +521,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               'aria-label': '选择项目',
               value: overrideProjectRoot || data.projectRoot || '',
               onChange: (e: any) => {
-                setSelection(null)
+                latestRequest.current += 1
+                selectItem(null)
                 setHighlightLine(null)
                 setOverrideProjectRoot(e.target.value)
               },
@@ -495,6 +565,16 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
           'button',
           {
             type: 'button',
+            className: 'cr-btn cr-btn-xs',
+            disabled: loading || busy,
+            onClick: () => void loadArchives(selectedDocumentPath(archiveView.current.selection)),
+          },
+          loading ? '加载中…' : '刷新',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
             className: 'cr-btn cr-btn-xs cr-btn-primary',
             onClick: () => {
               setNewPath('specs/software-spec.md')
@@ -518,7 +598,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         h(
           'div',
           { style: { display: 'flex', gap: '6px' } },
-          h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void loadArchives(selection?.kind === 'doc' ? selection.path : undefined) }, '重试'),
+          h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void loadArchives(selectedDocumentPath(archiveView.current.selection)) }, '重试'),
           h('button', { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost', onClick: () => setError(null) }, '关闭'),
         ),
       ),
@@ -568,7 +648,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               type: 'button',
               className: `cr-rail-item${isSelected ? ' is-active' : ''}`,
               onClick: () => {
-                setSelection({ kind: 'doc', path: doc.path })
+                selectItem({ kind: 'doc', path: doc.path })
                 setHighlightLine(null)
                 setRightTab('content')
                 void loadArchives(doc.path)
@@ -598,7 +678,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               key: p.precedentId,
               type: 'button',
               className: `cr-rail-item${isSelected ? ' is-active' : ''}`,
-              onClick: () => setSelection({ kind: 'precedent', precedentId: p.precedentId }),
+              onClick: () => selectItem({ kind: 'precedent', precedentId: p.precedentId }),
             },
             h(
               'div',
@@ -623,7 +703,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               key: c.caseId,
               type: 'button',
               className: `cr-rail-item${isSelected ? ' is-active' : ''}`,
-              onClick: () => setSelection({ kind: 'case', caseId: c.caseId }),
+              onClick: () => selectItem({ kind: 'case', caseId: c.caseId }),
             },
             h(
               'div',
@@ -643,8 +723,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       // Right Document / Precedent / Case Inspector
       h(
         'div',
-        { className: 'cr-main-pane' },
-        loading && !data &&
+        { className: 'cr-main-pane cr-archive-main' },
+        loading && !activeDoc && !activePrecedent && !activeCase &&
           h(
             'div',
             { className: 'cr-card', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
@@ -707,7 +787,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       openPromptDialog({
                         mode: 'ask',
                         targetLabel: activeDoc.title || activeDoc.path,
-                        anchorContext: `文档：\`${activeDoc.path}\`（类别：${CATEGORY_LABELS[activeDoc.category]}）`,
+                        anchorContext: `文档：\`${activeDoc.path}\`（类别：${CATEGORY_LABELS[activeDoc.category]}，SHA256：${activeDoc.sha256 ?? '无'}）`,
                         initialText: `请解释「${activeDoc.path}」中的核心约束、边界条件，以及当前代码库是否完全符合。`,
                       }),
                   },
@@ -723,7 +803,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       openPromptDialog({
                         mode: 'revise',
                         targetLabel: activeDoc.title || activeDoc.path,
-                        anchorContext: `文档：\`${activeDoc.path}\`（类别：${CATEGORY_LABELS[activeDoc.category]}）`,
+                        anchorContext: `文档：\`${activeDoc.path}\`（类别：${CATEGORY_LABELS[activeDoc.category]}，SHA256：${activeDoc.sha256 ?? '无'}）`,
                         initialText: `请补充或修订「${activeDoc.path}」的以下条款：\n- `,
                       }),
                   },
@@ -748,22 +828,6 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               h(
                 'div',
                 { key: 'content', className: `cr-archive-doc-grid cr-view-enter${hasToc && tocOpen ? '' : ' no-toc'}` },
-                activeDoc.content === null
-                  ? h('div', { className: 'cr-card cr-muted' }, '该文档尚未写入磁盘，请切换到「编辑」或先在审阅中批准提案。')
-                  : h(
-                      'div',
-                      { className: 'cr-doc-viewer' },
-                      docLines.map((lineText, idx) => {
-                        const lineNum = idx + 1
-                        const highlighted = highlightLine === lineNum
-                        return h(
-                          'div',
-                          { key: lineNum, id: `cr-doc-line-${lineNum}`, className: `cr-doc-line${highlighted ? ' is-highlight' : ''}` },
-                          h('span', { className: 'cr-diff-ln' }, String(lineNum)),
-                          h('span', { style: { paddingLeft: '10px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, lineText || ' '),
-                        )
-                      }),
-                    ),
                 hasToc &&
                   tocOpen &&
                   h(
@@ -801,7 +865,10 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                               onClick: () => {
                                 setHighlightLine(item.line)
                                 const el = typeof document !== 'undefined' ? document.getElementById(`cr-doc-line-${item.line}`) : null
-                                el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                                el?.scrollIntoView({
+                                  behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+                                  block: 'center',
+                                })
                               },
                             },
                             item.heading,
@@ -821,7 +888,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                                   openPromptDialog({
                                     mode: 'ask',
                                     targetLabel: item.heading,
-                                    anchorContext: `文件：\`${activeDoc.path}\` 第 ${item.line} 行\n章节：${item.heading}\n\`\`\`\n${excerpt}\n\`\`\``,
+                                    anchorContext: `文件：\`${activeDoc.path}\` 第 ${item.line} 行\nSHA256：${activeDoc.sha256 ?? '无'}\n章节：${item.heading}\n\`\`\`\n${excerpt}\n\`\`\``,
                                     initialText: `关于条款「${item.heading}」，请说明其验收标准与潜在冲突点：`,
                                   })
                                 },
@@ -840,7 +907,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                                   openPromptDialog({
                                     mode: 'revise',
                                     targetLabel: item.heading,
-                                    anchorContext: `文件：\`${activeDoc.path}\` 第 ${item.line} 行\n章节：${item.heading}\n\`\`\`\n${excerpt}\n\`\`\``,
+                                    anchorContext: `文件：\`${activeDoc.path}\` 第 ${item.line} 行\nSHA256：${activeDoc.sha256 ?? '无'}\n章节：${item.heading}\n\`\`\`\n${excerpt}\n\`\`\``,
                                     initialText: `请修订条款「${item.heading}」：\n- `,
                                   })
                                 },
@@ -852,8 +919,24 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       ),
                     ),
                   ),
+                activeDoc.content === null
+                  ? h('div', { className: 'cr-card cr-muted' }, '该文档尚未写入磁盘，请切换到「编辑」或先在审阅中批准提案。')
+                  : h(
+                      'div',
+                      { className: 'cr-doc-viewer' },
+                      docLines.map((lineText, idx) => {
+                        const lineNum = idx + 1
+                        const highlighted = highlightLine === lineNum
+                        return h(
+                          'div',
+                          { key: lineNum, id: `cr-doc-line-${lineNum}`, className: `cr-doc-line${highlighted ? ' is-highlight' : ''}` },
+                          h('span', { className: 'cr-diff-ln' }, String(lineNum)),
+                          h('span', { style: { paddingLeft: '10px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, lineText || ' '),
+                        )
+                      }),
+                    ),
               ),
-            rightTab === 'edit' &&
+            rightTab === 'edit' && editFields &&
               h(
                 'div',
                 { key: 'edit', className: 'cr-card cr-view-enter' },
@@ -864,15 +947,15 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                     type: 'text',
                     className: 'cr-input',
                     placeholder: '文档标题',
-                    value: editTitle,
-                    onChange: (e: any) => setEditTitle(e.target.value),
+                    value: editFields.title,
+                    onChange: (e: any) => updateEditFields({ title: e.target.value }),
                   }),
                   h(
                     'select',
                     {
                       className: 'cr-select',
-                      value: editCategory,
-                      onChange: (e: any) => setEditCategory(e.target.value as ArchiveCategoryDto),
+                      value: editFields.category,
+                      onChange: (e: any) => updateEditFields({ category: e.target.value as ArchiveCategoryDto }),
                     },
                     h('option', { value: 'software_spec' }, '软件规范'),
                     h('option', { value: 'dev_spec' }, '开发规范'),
@@ -883,16 +966,16 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                 h('textarea', {
                   className: 'cr-textarea',
                   style: { minHeight: '360px', fontFamily: 'var(--cr-font-mono)', fontSize: '12px', marginBottom: '10px' },
-                  value: editContent,
-                  onChange: (e: any) => setEditContent(e.target.value),
+                  value: editFields.content,
+                  onChange: (e: any) => updateEditFields({ content: e.target.value }),
                 }),
                 h('input', {
                   type: 'text',
                   className: 'cr-input',
                   style: { width: '100%', marginBottom: '10px' },
                   placeholder: '本次修改说明（可选）…',
-                  value: editRationale,
-                  onChange: (e: any) => setEditRationale(e.target.value),
+                  value: editFields.rationale,
+                  onChange: (e: any) => updateEditFields({ rationale: e.target.value }),
                 }),
                 h(
                   'div',
@@ -905,8 +988,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
                       h('input', {
                         type: 'checkbox',
-                        checked: editInSpecFiles,
-                        onChange: (e: any) => setEditInSpecFiles(Boolean(e.target.checked)),
+                        checked: editFields.inSpecFiles,
+                        onChange: (e: any) => updateEditFields({ inSpecFiles: Boolean(e.target.checked) }),
                       }),
                       h('span', null, '纳入项目正式规范'),
                     ),
@@ -915,8 +998,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
                       h('input', {
                         type: 'checkbox',
-                        checked: editProtected,
-                        onChange: (e: any) => setEditProtected(Boolean(e.target.checked)),
+                        checked: editFields.protected,
+                        onChange: (e: any) => updateEditFields({ protected: Boolean(e.target.checked) }),
                       }),
                       h('span', null, '修改前需人工审批'),
                     ),
@@ -969,10 +1052,10 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                             h(
                               'tr',
                               null,
-                              h('th', null, '版本'),
+                              h('th', null, '提案版本'),
                               h('th', null, '变更说明'),
                               h('th', null, '状态'),
-                              h('th', null, '审批结果'),
+                              h('th', null, '审批结果与来源'),
                               h('th', null, '时间'),
                             ),
                           ),
@@ -983,7 +1066,12 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                               h(
                                 'tr',
                                 { key: `${item.proposalId}@${item.revision}` },
-                                h('td', { style: { fontFamily: 'var(--cr-font-mono)' }, title: `${item.proposalId} #${item.shortCode}` }, `v${item.revision}`),
+                                h(
+                                  'td',
+                                  { style: { fontFamily: 'var(--cr-font-mono)', overflowWrap: 'anywhere' } },
+                                  `${item.proposalId}@v${item.revision}`,
+                                  item.shortCode && h('div', { className: 'cr-muted' }, `#${item.shortCode}`),
+                                ),
                                 h(
                                   'td',
                                   null,
@@ -991,7 +1079,12 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                                   h('div', { className: 'cr-muted' }, item.rationale),
                                 ),
                                 h('td', null, h('span', { className: 'cr-badge' }, historyStateLabel(item.state, item.applyStatus))),
-                                h('td', { className: 'cr-muted', style: { fontSize: '11.5px' } }, decisionSummary(item.decision, item.decisionSource?.kind)),
+                                h(
+                                  'td',
+                                  { style: { overflowWrap: 'anywhere' } },
+                                  decisionLabel(item.decision),
+                                  item.decision && h('div', { className: 'cr-muted', style: { fontSize: '11.5px' } }, String(item.decisionSource?.kind ?? 'manual')),
+                                ),
                                 h('td', { className: 'cr-muted' }, formatIsoShort(item.decidedAt ?? item.createdAt)),
                               ),
                             ),
@@ -1060,7 +1153,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                         mode: 'ask',
                         targetLabel: `判例 ${activePrecedent.precedentId}`,
                         anchorContext: `判例：\`${activePrecedent.precedentId}\`\n目标对象：\`${activePrecedent.targetObject}\`\n裁决说明：${activePrecedent.rulingText}`,
-                        initialText: `请评估判例「${activePrecedent.precedentId}」的适用边界，以及是否应升格为正式规范条款：`,
+                        initialText: `请评估判例「${activePrecedent.precedentId}」的适用边界、当前已用额度 (${activePrecedent.usedCount}/${activePrecedent.maxUses})，以及是否应升格为正式规范条款：`,
                       }),
                   },
                   h(MessageIcon, { size: 12 }),
@@ -1075,8 +1168,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       openPromptDialog({
                         mode: 'revise',
                         targetLabel: `升格判例 ${activePrecedent.precedentId}`,
-                        anchorContext: `判例：\`${activePrecedent.precedentId}\`\n目标对象：\`${activePrecedent.targetObject}\`\n裁决说明：${activePrecedent.rulingText}`,
-                        initialText: `请将判例「${activePrecedent.precedentId}」升格为正式规范条款：`,
+                        anchorContext: `判例：\`${activePrecedent.precedentId}\`\n目标对象：\`${activePrecedent.targetObject}\`\n关联案例：${activePrecedent.caseIds.join(', ') || '无'}\n裁决说明：${activePrecedent.rulingText}`,
+                        initialText: `请将判例「${activePrecedent.precedentId}」升格为正式规范条款，并在提案中包含案例编号供溯源：`,
                       }),
                   },
                   h(SparklesIcon, { size: 12 }),
@@ -1173,7 +1266,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                     openPromptDialog({
                       mode: 'ask',
                       targetLabel: `案例 ${activeCase.caseId}`,
-                      anchorContext: `案例：\`${activeCase.caseId}\`\n意图：${activeCase.intent}\n差异引用：${activeCase.diffRef}`,
+                      anchorContext: `案例：\`${activeCase.caseId}\` (${activeCase.status})\n意图：${activeCase.intent}\n差异引用：${activeCase.diffRef}\n锚点：${JSON.stringify(activeCase.anchors)}`,
                       initialText: `请分析案例「${activeCase.caseId}」是否需要补充规范条款或建立判例：`,
                     }),
                 },
@@ -1184,7 +1277,11 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             h('p', { style: { margin: '0 0 8px' } }, h('strong', null, '意图：'), activeCase.intent),
             h('div', { className: 'cr-muted', style: { marginBottom: '10px' } }, `变更引用：${activeCase.diffRef}`),
             activeCase.graduatedClauseRef &&
-              h('div', { className: 'cr-badge cr-badge-green', style: { marginBottom: '10px' } }, `已升格条款：${activeCase.graduatedClauseRef}`),
+              h(
+                'div',
+                { className: 'cr-badge cr-badge-green', style: { marginBottom: '10px' } },
+                `已升格条款：${activeCase.graduatedClauseRef}${activeCase.graduatedProposalId ? ` (${activeCase.graduatedProposalId})` : ''}`,
+              ),
             h('div', { style: { fontWeight: 600, fontSize: '12px', marginBottom: '6px' } }, '记录时间线'),
             activeCase.timeline.map((ev, i) =>
               h(

@@ -39,6 +39,8 @@ function stateBadgeInfo(state: string): { readonly label: string; readonly cls: 
       return { label: '已生效', cls: 'cr-badge-green' }
     case 'approved':
       return { label: '已批准', cls: 'cr-badge-green' }
+    case 'applying':
+      return { label: '写入中', cls: 'cr-badge-amber' }
     case 'returned':
       return { label: '已退回', cls: 'cr-badge-amber' }
     case 'rejected':
@@ -67,21 +69,32 @@ function decisionLabel(decision: string): string {
   }
 }
 
-function applyStatusLabel(status: string): string {
+function applyStatusBadgeInfo(status: string): { readonly label: string; readonly cls: string } {
   switch (status) {
     case 'applied':
     case 'succeeded':
     case 'committed':
-      return '已写入磁盘'
+      return { label: '已写入磁盘', cls: 'cr-badge-green' }
     case 'conflict':
     case 'failed':
-      return '写入冲突'
+      return { label: '写入冲突', cls: 'cr-badge-red' }
+    case 'applying':
     case 'pending':
     case 'in_progress':
-      return '写入中'
+      return { label: '写入中', cls: 'cr-badge-amber' }
     default:
-      return status
+      return { label: status, cls: '' }
   }
+}
+
+function enabledReviewMenuItems(menu: HTMLDivElement | null): HTMLButtonElement[] {
+  return Array.from(menu?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])
+}
+
+function focusReviewMenuItem(menu: HTMLDivElement | null, position: 'first' | 'last'): void {
+  const items = enabledReviewMenuItems(menu)
+  const item = position === 'last' ? items.at(-1) : items[0]
+  item?.focus({ preventScroll: true })
 }
 
 function fileOpBadgeInfo(op: string): { readonly label: string; readonly cls: string } {
@@ -205,11 +218,18 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   const [replacement, setReplacement] = React.useState<ReviewReplacementDto | null>(null)
   const [moreMenuOpen, setMoreMenuOpen] = React.useState(false)
   const moreMenuRef = React.useRef<HTMLDivElement | null>(null)
+  const moreTriggerRef = React.useRef<HTMLButtonElement | null>(null)
+  const moreInitialFocus = React.useRef<'first' | 'last'>('first')
   const currentReview = React.useRef<ReviewViewDto | null>(null)
   const contentRoot = React.useRef<HTMLElement | null>(null)
   const captureReplacementMotion = useReviewReplacementMotion(contentRoot, replacement)
   const requestGeneration = React.useRef(0)
   const selectedReviewDigest = React.useRef<string | undefined>(undefined)
+
+  React.useLayoutEffect(() => {
+    if (!moreMenuOpen) return
+    focusReviewMenuItem(moreMenuRef.current, moreInitialFocus.current)
+  }, [moreMenuOpen])
 
   React.useEffect(() => {
     if (!moreMenuOpen) return
@@ -217,16 +237,49 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
       if (event.target instanceof Node && moreMenuRef.current?.contains(event.target)) return
       setMoreMenuOpen(false)
     }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMoreMenuOpen(false)
-    }
     document.addEventListener('pointerdown', dismiss)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('pointerdown', dismiss)
-      document.removeEventListener('keydown', onKey)
-    }
+    return () => document.removeEventListener('pointerdown', dismiss)
   }, [moreMenuOpen])
+
+  const closeMoreMenu = () => {
+    setMoreMenuOpen(false)
+    moreTriggerRef.current?.focus({ preventScroll: true })
+  }
+
+  const handleMoreMenuKeys = (event: KeyboardEvent) => {
+    if (!moreMenuOpen) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeMoreMenu()
+      return
+    }
+    if (event.target === moreTriggerRef.current) return
+
+    const items = enabledReviewMenuItems(moreMenuRef.current)
+    const index = items.findIndex((item) => item === event.target)
+    if (index < 0) return
+
+    let nextIndex: number
+    switch (event.key) {
+      case 'Home':
+        nextIndex = 0
+        break
+      case 'End':
+        nextIndex = items.length - 1
+        break
+      case 'ArrowDown':
+        nextIndex = (index + 1) % items.length
+        break
+      case 'ArrowUp':
+        nextIndex = (index + items.length - 1) % items.length
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    items[nextIndex]?.focus({ preventScroll: true })
+  }
 
   const applyReviewData = React.useCallback((response: ReviewsResponseDto) => {
     const review = response.activeReview
@@ -281,6 +334,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   }, [loadReviews])
 
   const activeReview = data?.activeReview ?? null
+  const applyStatus = activeReview?.applyOperation && applyStatusBadgeInfo(activeReview.applyOperation.status)
   const activeProposalId = activeReview?.proposalId
   const changeToken = data?.changeToken
   const processing = data?.annotations.some(({ status }) => status === 'processing' || status === 'queued')
@@ -484,7 +538,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
 
   const handleReturnToSpec = async () => {
     if (!activeReview) return
-    setMoreMenuOpen(false)
+    closeMoreMenu()
     setBusy(true)
     setError(null)
     setBanner(null)
@@ -498,7 +552,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
         digest: activeReview.reviewDigest,
         feedbackInConversation: true,
       })
-      setBanner('已退回当前提案，等待重新修订。')
+      setBanner(`已记录退回提案 ${activeReview.proposalId}。`)
       await loadReviews(activeReview.proposalId)
     } catch (err) {
       reportAnnotationError(err)
@@ -648,7 +702,15 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
           ),
           h(
             'div',
-            { className: 'cr-menu-wrap', ref: moreMenuRef },
+            {
+              className: 'cr-menu-wrap',
+              ref: moreMenuRef,
+              onKeyDown: handleMoreMenuKeys,
+              onBlur: (event: FocusEvent) => {
+                if (event.relatedTarget instanceof Node && moreMenuRef.current?.contains(event.relatedTarget)) return
+                setMoreMenuOpen(false)
+              },
+            },
             h(
               'button',
               {
@@ -657,7 +719,21 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                 'aria-expanded': moreMenuOpen,
                 'aria-haspopup': 'menu',
                 disabled: actionsDisabled,
-                onClick: () => setMoreMenuOpen((open) => !open),
+                ref: moreTriggerRef,
+                onClick: () => {
+                  moreInitialFocus.current = 'first'
+                  setMoreMenuOpen((open) => !open)
+                },
+                onKeyDown: (event: KeyboardEvent) => {
+                  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+                  event.preventDefault()
+                  moreInitialFocus.current = event.key === 'ArrowUp' ? 'last' : 'first'
+                  if (moreMenuOpen) {
+                    focusReviewMenuItem(moreMenuRef.current, moreInitialFocus.current)
+                  } else {
+                    setMoreMenuOpen(true)
+                  }
+                },
               },
               '更多',
               h(ChevronDownIcon, { size: 12 }),
@@ -665,17 +741,18 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
             moreMenuOpen &&
               h(
                 'div',
-                { className: 'cr-dropdown-menu', role: 'menu' },
+                { className: 'cr-dropdown-menu', role: 'menu', 'aria-label': '更多审阅操作' },
                 h(
                   'button',
                   {
                     type: 'button',
                     role: 'menuitem',
+                    tabIndex: -1,
                     className: 'cr-dropdown-item',
                     disabled: allSelected,
                     onClick: () => {
                       setSelectedKeys(collectAllHunkKeys(activeReview))
-                      setMoreMenuOpen(false)
+                      closeMoreMenu()
                     },
                   },
                   '全选所有修改',
@@ -685,11 +762,12 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                   {
                     type: 'button',
                     role: 'menuitem',
+                    tabIndex: -1,
                     className: 'cr-dropdown-item',
                     disabled: selectedCount === 0,
                     onClick: () => {
                       setSelectedKeys(new Set())
-                      setMoreMenuOpen(false)
+                      closeMoreMenu()
                     },
                   },
                   '取消全选',
@@ -699,11 +777,12 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                   {
                     type: 'button',
                     role: 'menuitem',
+                    tabIndex: -1,
                     className: 'cr-dropdown-item',
                     style: { color: 'var(--cr-amber-fg)' },
                     onClick: () => void handleReturnToSpec(),
                   },
-                  '退回提案',
+                  '仅记录退回',
                 ),
               ),
           ),
@@ -826,7 +905,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
             )
           : h(
               'div',
-              { key: `${activeReview.proposalId}@${activeReview.revision}`, className: 'cr-view-enter' },
+              { key: activeReview.proposalId, className: 'cr-view-enter' },
               h(
                 'div',
                 { className: 'cr-card' },
@@ -848,8 +927,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                     { style: { marginTop: '10px', padding: '7px 10px', borderRadius: 'var(--cr-radius-sm)', background: 'var(--cr-surface-subtle)', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
                     h('strong', null, decisionLabel(activeReview.decision.decision)),
                     h('span', { className: 'cr-muted' }, formatIsoShort(activeReview.decision.decidedAt)),
-                    activeReview.applyOperation &&
-                      h('span', { className: 'cr-badge cr-badge-green' }, applyStatusLabel(activeReview.applyOperation.status)),
+                    applyStatus && h('span', { className: `cr-badge ${applyStatus.cls}` }, applyStatus.label),
                   ),
                 h(
                   'details',
