@@ -13,59 +13,48 @@ import {
   type ModelOverrideDto,
 } from './api.ts'
 import { CodeRulerArchivesView } from './archives-view.ts'
+import { CheckIcon, ShieldIcon } from './icons.ts'
 import { CodeRulerReviewView } from './review-view.ts'
 import { formatIsoShort, formatTokenCount, Fragment, h, React, type ClientContext } from './runtime.ts'
 
 export function CodeRulerSidebarIcon(props: { readonly size?: number }) {
-  const size = props?.size ?? 16
-  return h(
-    'svg',
-    {
-      width: size,
-      height: size,
-      viewBox: '0 0 24 24',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.9,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': 'true',
-    },
-    h('path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }),
-    h('path', { d: 'M8.5 12.5 11 15l4.5-5' }),
-  )
+  return h(ShieldIcon, { size: props?.size ?? 16 })
 }
 
 const ROLE_META: ReadonlyArray<{
   readonly id: 'spec' | 'dev' | 'drift'
   readonly title: string
+  readonly tag: string
   readonly desc: string
   readonly allowHelper: boolean
 }> = [
   {
     id: 'spec',
-    title: 'Spec · 规范起草与审阅',
-    desc: '负责编写与修订正式规范、契约文档与提案差异（sdd_propose / sdd_revise），不可越权应用改动。',
+    title: 'Spec · 规范起草',
+    tag: '规范',
+    desc: '负责编写与修订项目规范、契约文档并提交变更草案，不直接改写受保护文件。',
     allowHelper: true,
   },
   {
     id: 'dev',
-    title: 'Dev · 代码实施与验证',
-    desc: '负责依据已批准规范实施代码修复并执行针对性验证；允许拆分独立模块给下级子代理并行推进。',
+    title: 'Dev · 代码实现',
+    tag: '开发',
+    desc: '依据已批准的规范实施代码修改与验证，可将独立子模块拆分为并行任务。',
     allowHelper: true,
   },
   {
     id: 'drift',
-    title: 'Drift · 独立只读审计',
-    desc: '强制在只读隔离预设（sdd-drift-readonly）下核验代码、规范与判例证据，禁止派生下级代理或写文件。',
+    title: 'Drift · 独立审计',
+    tag: '只读审计',
+    desc: '在独立只读环境下核验代码实现与规范、判例是否一致，绝不修改文件。',
     allowHelper: false,
   },
 ]
 
 const AUDIT_TRIGGERS: ReadonlyArray<{ readonly id: string; readonly label: string }> = [
-  { id: 'spec-meaning-change', label: '规范语义变更 (spec-meaning-change)' },
-  { id: 'spec-scope-change', label: '规范范围变更 (spec-scope-change)' },
-  { id: 'permission-change', label: '权限/安全边界变更 (permission-change)' },
+  { id: 'spec-meaning-change', label: '规范含义变更' },
+  { id: 'spec-scope-change', label: '规范范围变更' },
+  { id: 'permission-change', label: '权限与安全变更' },
 ]
 
 function ModelOverrideSelector(props: {
@@ -116,7 +105,7 @@ function ModelOverrideSelector(props: {
             selectModel(provider, selectedModel ?? provider?.models[0])
           },
         },
-        h('option', { value: 'inherit' }, '跟随主模型继承'),
+        h('option', { value: 'inherit' }, '跟随主模型'),
         h(
           'option',
           { value: 'explicit', disabled: providers.length === 0 },
@@ -144,11 +133,12 @@ function ModelOverrideSelector(props: {
                 selectModel(provider, provider?.models[0])
               },
             },
-            !selectedProvider && h(
-              'option',
-              { value: value.provider ?? '', disabled: true },
-              value.provider ? `${value.provider}（不可用）` : '选择提供方',
-            ),
+            !selectedProvider &&
+              h(
+                'option',
+                { value: value.provider ?? '', disabled: true },
+                value.provider ? `${value.provider}（不可用）` : '选择提供方',
+              ),
             providers.map((p) =>
               h('option', { key: p.id, value: p.id }, `${p.name} (${p.models.length})`),
             ),
@@ -167,11 +157,12 @@ function ModelOverrideSelector(props: {
               value: value.model ?? '',
               onChange: (e: any) => selectModel(selectedProvider, models.find((item) => item.id === e.target.value)),
             },
-            !selectedModel && h(
-              'option',
-              { value: value.model ?? '', disabled: true },
-              value.model ? `${value.model}（不可用）` : '选择模型',
-            ),
+            !selectedModel &&
+              h(
+                'option',
+                { value: value.model ?? '', disabled: true },
+                value.model ? `${value.model}（不可用）` : '选择模型',
+              ),
             models.map((m) => h('option', { key: m.id, value: m.id }, m.name || m.id)),
           ),
         ),
@@ -229,16 +220,16 @@ function RoleConfigSection(props: {
       h(
         'div',
         { className: 'cr-card-title' },
-        h('span', null, '全局协作开关与调度策略'),
+        h('span', null, '协作与调度'),
         h(
           'button',
           {
             type: 'button',
-            className: 'cr-btn cr-btn-xs',
+            className: 'cr-btn cr-btn-xs cr-btn-ghost',
             disabled: saving,
             onClick: () => void onSave({ reset: true }),
           },
-          '恢复默认设置',
+          '恢复默认',
         ),
       ),
       h(
@@ -247,8 +238,8 @@ function RoleConfigSection(props: {
         h(
           'div',
           { className: 'cr-label-col' },
-          h('strong', null, '自动角色派发 (Auto-Dispatch)'),
-          h('span', { className: 'cr-muted' }, '启用后，主 Agent 根据任务性质自动通过 sdd_dispatch 委派 Spec / Dev / Drift。'),
+          h('strong', null, '自动分工协作'),
+          h('span', { className: 'cr-muted' }, '开启后，助手会按任务性质自动安排规范、开发与审计角色。'),
         ),
         h(
           'label',
@@ -275,8 +266,8 @@ function RoleConfigSection(props: {
         h(
           'div',
           { className: 'cr-label-col' },
-          h('strong', null, '允许角色下级子代理 (深度 2)'),
-          h('span', { className: 'cr-muted' }, '允许 Spec / Dev 一级角色把独立子模块进一步委派给自己专属的下级子代理。'),
+          h('strong', null, '允许拆分并行子任务'),
+          h('span', { className: 'cr-muted' }, '允许规范与开发角色将独立模块拆交给轻量模型并行处理。'),
         ),
         h(
           'label',
@@ -294,7 +285,7 @@ function RoleConfigSection(props: {
             { className: `cr-switch-track${preferences.allowRoleSubagents ? ' is-on' : ''}` },
             h('div', { className: 'cr-switch-thumb' }),
           ),
-          h('span', null, preferences.allowRoleSubagents ? '允许' : '禁止'),
+          h('span', null, preferences.allowRoleSubagents ? '允许' : '关闭'),
         ),
       ),
       h(
@@ -303,8 +294,8 @@ function RoleConfigSection(props: {
         h(
           'div',
           { className: 'cr-label-col' },
-          h('strong', null, '最大并行 Dev 子代理数'),
-          h('span', { className: 'cr-muted' }, '限制同时并发改码的 Dev 代理上限（1~4）。'),
+          h('strong', null, '并行开发上限'),
+          h('span', { className: 'cr-muted' }, '同时改写代码的开发任务最大并发数。'),
         ),
         h(
           'select',
@@ -315,7 +306,7 @@ function RoleConfigSection(props: {
             onChange: (e: any) =>
               void onSave({ preferences: { maxParallelDev: Number(e.target.value) } }),
           },
-          [1, 2, 3, 4].map((n) => h('option', { key: n, value: String(n) }, `${n} 个并行 Dev`)),
+          [1, 2, 3, 4].map((n) => h('option', { key: n, value: String(n) }, `${n} 个并行任务`)),
         ),
       ),
       !compact &&
@@ -325,28 +316,30 @@ function RoleConfigSection(props: {
           h(
             'div',
             { className: 'cr-label-col' },
-            h('strong', null, 'Drift 自动审计触发条件 (auditOn)'),
-            h('span', { className: 'cr-muted' }, '出现以下高风险变更时提示主代理派发 Drift 只读核查。'),
+            h('strong', null, '高风险变更自动复核'),
+            h('span', { className: 'cr-muted' }, '检测到以下变更时，自动提醒进行只读审计。'),
           ),
           h(
             'div',
             { className: 'cr-audit-triggers' },
-            AUDIT_TRIGGERS.map((item) =>
-              h(
+            AUDIT_TRIGGERS.map((item) => {
+              const checked = preferences.auditOn.includes(item.id)
+              return h(
                 'label',
                 {
                   key: item.id,
-                  style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' },
+                  className: `cr-trigger-chip${checked ? ' is-checked' : ''}`,
                 },
                 h('input', {
                   type: 'checkbox',
-                  checked: preferences.auditOn.includes(item.id),
+                  checked,
                   disabled: saving,
                   onChange: () => toggleAudit(item.id),
                 }),
+                checked && h(CheckIcon, { size: 12 }),
                 h('span', null, item.label),
-              ),
-            ),
+              )
+            }),
           ),
         ),
     ),
@@ -364,14 +357,14 @@ function RoleConfigSection(props: {
             h('span', null, role.title),
             h(
               'span',
-              { className: `cr-badge ${role.id === 'drift' ? 'cr-badge-amber' : 'cr-badge-blue'}` },
-              role.id.toUpperCase(),
+              { className: `cr-badge ${role.id === 'drift' ? 'cr-badge-amber' : role.id === 'dev' ? 'cr-badge-green' : 'cr-badge-blue'}` },
+              role.tag,
             ),
           ),
           h('p', { className: 'cr-muted', style: { margin: '0 0 10px' } }, role.desc),
           h(ModelOverrideSelector, {
-            label: '默认角色模型 (一级子代理)',
-            hint: '主 Agent 委派给该角色时使用的默认模型。',
+            label: '主模型',
+            hint: '执行该角色核心任务时使用的模型。',
             value: cfg.primary,
             providers: availableProviders,
             disabled: saving,
@@ -380,8 +373,8 @@ function RoleConfigSection(props: {
           }),
           role.allowHelper
             ? h(ModelOverrideSelector, {
-                label: '下级子代理模型 (二级 Helper)',
-                hint: '该角色再向下拆分子任务时使用（可配轻量高性价比模型）。',
+                label: '子任务轻量模型',
+                hint: '拆分并行子任务时使用，推荐高性价比模型。',
                 value: cfg.subagent,
                 providers: availableProviders,
                 disabled: saving || !preferences.allowRoleSubagents,
@@ -390,12 +383,8 @@ function RoleConfigSection(props: {
               })
             : h(
                 'div',
-                { className: 'cr-field-row' },
-                h(
-                  'div',
-                  { className: 'cr-muted', style: { fontSize: '11px' } },
-                  '下级子代理模型：Drift 处于只读隔离预设中，严格禁止再向下派生。',
-                ),
+                { className: 'cr-role-card-footer' },
+                '只读隔离角色不支持向下拆分，以确保审计结论完全独立。',
               ),
         )
       }),
@@ -404,10 +393,10 @@ function RoleConfigSection(props: {
 }
 
 const ROLE_COLORS: Record<'lead' | 'spec' | 'dev' | 'drift', { label: string; color: string }> = {
-  lead: { label: 'Lead 主会话', color: '#64748b' },
-  spec: { label: 'Spec 规范', color: '#2563eb' },
-  dev: { label: 'Dev 开发', color: '#16a34a' },
-  drift: { label: 'Drift 审计', color: '#d97706' },
+  lead: { label: '主会话', color: 'var(--cr-neutral)' },
+  spec: { label: 'Spec 规范', color: 'var(--cr-accent)' },
+  dev: { label: 'Dev 开发', color: 'var(--cr-green)' },
+  drift: { label: 'Drift 审计', color: 'var(--cr-amber)' },
 }
 
 function TokenAnalyticsSection() {
@@ -419,17 +408,27 @@ function TokenAnalyticsSection() {
   const [confirmClear, setConfirmClear] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
-  const load = React.useCallback((r: 'all' | '7d' | '24h', proj: string) => {
-    setLoading(true)
+  const load = React.useCallback((r: 'all' | '7d' | '24h', proj: string, silent = false) => {
+    if (!silent) setLoading(true)
     setError(null)
     void fetchUsageAnalytics(r, proj || undefined)
       .then((res) => setSummary(res))
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setLoading(false))
+      .finally(() => {
+        if (!silent) setLoading(false)
+      })
   }, [])
 
   React.useEffect(() => {
     load(range, projectIdFilter)
+  }, [range, projectIdFilter, load])
+
+  React.useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') load(range, projectIdFilter, true)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
   }, [range, projectIdFilter, load])
 
   const handleClear = () => {
@@ -442,19 +441,21 @@ function TokenAnalyticsSection() {
     null,
     h(
       'div',
-      { className: 'cr-card', style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '10px' } },
+      { className: 'cr-card', style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '10px', padding: '10px 14px' } },
       h(
         'div',
         { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' } },
         h(
           'div',
-          { className: 'cr-tabs' },
+          { className: 'cr-tabs', role: 'tablist', 'aria-label': '统计时间范围' },
           (['all', '7d', '24h'] as const).map((r) =>
             h(
               'button',
               {
                 key: r,
                 type: 'button',
+                role: 'tab',
+                'aria-selected': range === r,
                 className: `cr-tab${range === r ? ' is-active' : ''}`,
                 onClick: () => setRange(r),
               },
@@ -468,10 +469,11 @@ function TokenAnalyticsSection() {
             'select',
             {
               className: 'cr-select',
+              'aria-label': '按项目筛选',
               value: projectIdFilter,
               onChange: (e: any) => setProjectIdFilter(e.target.value),
             },
-            h('option', { value: '' }, '所有项目汇总'),
+            h('option', { value: '' }, '全部项目'),
             summary.byProject.map((p) =>
               h('option', { key: p.projectId, value: p.projectId }, `${p.projectName} (${formatTokenCount(p.totalTokens)})`),
             ),
@@ -479,47 +481,56 @@ function TokenAnalyticsSection() {
       ),
       h(
         'div',
-        { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'cr-btn',
-            onClick: () => load(range, projectIdFilter),
-          },
-          loading ? '刷新中...' : '刷新统计',
-        ),
+        { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
         confirmClear
           ? h(
               Fragment,
               null,
               h(
                 'button',
-                { type: 'button', className: 'cr-btn cr-btn-danger', onClick: handleClear },
-                '确认清空记录',
+                { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-danger', onClick: handleClear },
+                '确认清空',
               ),
               h(
                 'button',
-                { type: 'button', className: 'cr-btn', onClick: () => setConfirmClear(false) },
+                { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setConfirmClear(false) },
                 '取消',
               ),
             )
           : h(
               'button',
-              { type: 'button', className: 'cr-btn', onClick: () => setConfirmClear(true) },
-              '清空统计',
+              { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost', onClick: () => setConfirmClear(true) },
+              '清空记录',
             ),
       ),
     ),
     error &&
-      h('div', { className: 'cr-card', style: { borderColor: '#dc2626', color: '#dc2626' } }, `加载统计失败：${error}`),
+      h(
+        'div',
+        { className: 'cr-card', style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+        h('span', null, `加载统计失败：${error}`),
+        h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => load(range, projectIdFilter) }, '重试'),
+      ),
+    loading && !summary &&
+      h(
+        'div',
+        { className: 'cr-grid-4', style: { marginBottom: '12px' } },
+        [0, 1, 2, 3].map((i) =>
+          h(
+            'div',
+            { key: i, className: 'cr-kpi', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h('div', { className: 'cr-skeleton', style: { width: '50%', height: '11px' } }),
+            h('div', { className: 'cr-skeleton', style: { width: '70%', height: '22px' } }),
+          ),
+        ),
+      ),
     summary &&
       h(
         Fragment,
         null,
         h(
           'div',
-          { className: 'cr-grid-4', style: { marginBottom: '14px' } },
+          { className: 'cr-grid-4', style: { marginBottom: '12px' } },
           h(
             'div',
             { className: 'cr-kpi' },
@@ -530,9 +541,9 @@ function TokenAnalyticsSection() {
           h(
             'div',
             { className: 'cr-kpi' },
-            h('div', { className: 'cr-kpi-label' }, '模型调用次数'),
+            h('div', { className: 'cr-kpi-label' }, '模型调用'),
             h('div', { className: 'cr-kpi-val' }, String(summary.totals.calls)),
-            h('div', { className: 'cr-muted' }, `推理 Token ${formatTokenCount(summary.totals.reasoningTokens)}`),
+            h('div', { className: 'cr-muted' }, `推理 ${formatTokenCount(summary.totals.reasoningTokens)}`),
           ),
           h(
             'div',
@@ -544,7 +555,7 @@ function TokenAnalyticsSection() {
           h(
             'div',
             { className: 'cr-kpi' },
-            h('div', { className: 'cr-kpi-label' }, '活跃项目 / 会话'),
+            h('div', { className: 'cr-kpi-label' }, '项目 / 会话'),
             h('div', { className: 'cr-kpi-val' }, `${summary.byProject.length} / ${summary.bySession.length}`),
             h('div', { className: 'cr-muted' }, `更新于 ${formatIsoShort(summary.generatedAt)}`),
           ),
@@ -555,24 +566,24 @@ function TokenAnalyticsSection() {
           h(
             'div',
             { className: 'cr-card-title' },
-            h('span', null, '各角色 Token 细分占比（含一级角色与二级下级子代理）'),
+            h('span', null, '角色用量分布'),
             h(
               'div',
-              { className: 'cr-tabs' },
+              { className: 'cr-tabs', role: 'tablist', 'aria-label': '用量明细视图' },
               h(
                 'button',
-                { type: 'button', className: `cr-tab${scopeTab === 'overview' ? ' is-active' : ''}`, onClick: () => setScopeTab('overview') },
-                '总览与模型',
+                { type: 'button', role: 'tab', 'aria-selected': scopeTab === 'overview', className: `cr-tab${scopeTab === 'overview' ? ' is-active' : ''}`, onClick: () => setScopeTab('overview') },
+                '按模型',
               ),
               h(
                 'button',
-                { type: 'button', className: `cr-tab${scopeTab === 'project' ? ' is-active' : ''}`, onClick: () => setScopeTab('project') },
-                `按项目分析 (${summary.byProject.length})`,
+                { type: 'button', role: 'tab', 'aria-selected': scopeTab === 'project', className: `cr-tab${scopeTab === 'project' ? ' is-active' : ''}`, onClick: () => setScopeTab('project') },
+                `按项目 (${summary.byProject.length})`,
               ),
               h(
                 'button',
-                { type: 'button', className: `cr-tab${scopeTab === 'session' ? ' is-active' : ''}`, onClick: () => setScopeTab('session') },
-                `按会话分析 (${summary.bySession.length})`,
+                { type: 'button', role: 'tab', 'aria-selected': scopeTab === 'session', className: `cr-tab${scopeTab === 'session' ? ' is-active' : ''}`, onClick: () => setScopeTab('session') },
+                `按会话 (${summary.bySession.length})`,
               ),
             ),
           ),
@@ -604,147 +615,151 @@ function TokenAnalyticsSection() {
                   { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' } },
                   h(
                     'span',
-                    { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 600 } },
-                    h('span', { style: { width: '8px', height: '8px', borderRadius: '99px', background: ROLE_COLORS[r.role].color } }),
+                    { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 600, fontSize: '12px' } },
+                    h('span', { style: { width: '7px', height: '7px', borderRadius: '99px', background: ROLE_COLORS[r.role].color } }),
                     ROLE_COLORS[r.role].label,
                   ),
                   h('span', { className: 'cr-badge' }, `${r.sharePct}%`),
                 ),
                 h('div', { style: { fontSize: '16px', fontWeight: 700 } }, formatTokenCount(r.totalTokens)),
-                h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, `主模型 ${formatTokenCount(r.primaryTokens)} · 下级 ${formatTokenCount(r.helperTokens)}`),
-                h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, `调用 ${r.calls} 次${r.topModel ? ` · ${r.topModel}` : ''}`),
+                h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, `主模型 ${formatTokenCount(r.primaryTokens)} · 子任务 ${formatTokenCount(r.helperTokens)}`),
+                h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, `${r.calls} 次调用${r.topModel ? ` · ${r.topModel}` : ''}`),
               ),
             ),
           ),
-          scopeTab === 'overview' &&
-            h(
-              'table',
-              { className: 'cr-table' },
+          h(
+            'div',
+            { key: scopeTab, className: 'cr-table-wrap cr-view-enter' },
+            scopeTab === 'overview' &&
               h(
-                'thead',
-                null,
+                'table',
+                { className: 'cr-table' },
                 h(
-                  'tr',
+                  'thead',
                   null,
-                  h('th', null, '模型路由'),
-                  h('th', null, '调用数'),
-                  h('th', null, '输入'),
-                  h('th', null, '缓存读'),
-                  h('th', null, '输出'),
-                  h('th', null, '总 Token'),
-                  h('th', null, '占比'),
+                  h(
+                    'tr',
+                    null,
+                    h('th', null, '模型'),
+                    h('th', null, '调用'),
+                    h('th', null, '输入'),
+                    h('th', null, '缓存读'),
+                    h('th', null, '输出'),
+                    h('th', null, '总计'),
+                    h('th', null, '占比'),
+                  ),
                 ),
-              ),
-              h(
-                'tbody',
-                null,
-                summary.byModel.length === 0
-                  ? h('tr', null, h('td', { colSpan: 7, className: 'cr-muted' }, '暂无消耗数据，运行会话后将自动按角色记录。'))
-                  : summary.byModel.map((m) =>
-                      h(
-                        'tr',
-                        { key: `${m.provider}/${m.model}` },
-                        h('td', null, `${m.provider}/${m.model}`),
-                        h('td', null, String(m.calls)),
-                        h('td', null, formatTokenCount(m.inputTokens)),
-                        h('td', null, formatTokenCount(m.cacheReadTokens)),
-                        h('td', null, formatTokenCount(m.outputTokens)),
-                        h('td', null, h('strong', null, formatTokenCount(m.totalTokens))),
-                        h('td', null, `${m.sharePct}%`),
-                      ),
-                    ),
-              ),
-            ),
-          scopeTab === 'project' &&
-            h(
-              'table',
-              { className: 'cr-table' },
-              h(
-                'thead',
-                null,
                 h(
-                  'tr',
+                  'tbody',
                   null,
-                  h('th', null, '项目'),
-                  h('th', null, '调用'),
-                  h('th', null, 'Lead'),
-                  h('th', null, 'Spec'),
-                  h('th', null, 'Dev'),
-                  h('th', null, 'Drift'),
-                  h('th', null, '总 Token'),
-                  h('th', null, '最近活跃'),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
-                summary.byProject.length === 0
-                  ? h('tr', null, h('td', { colSpan: 8, className: 'cr-muted' }, '暂无按项目统计数据。'))
-                  : summary.byProject.map((p) =>
-                      h(
-                        'tr',
-                        { key: p.projectId },
-                        h('td', { title: p.projectRoot }, h('strong', null, p.projectName)),
-                        h('td', null, String(p.calls)),
-                        h('td', null, formatTokenCount(p.roles.lead)),
-                        h('td', null, formatTokenCount(p.roles.spec)),
-                        h('td', null, formatTokenCount(p.roles.dev)),
-                        h('td', null, formatTokenCount(p.roles.drift)),
-                        h('td', null, `${formatTokenCount(p.totalTokens)} (${p.sharePct}%)`),
-                        h('td', { className: 'cr-muted' }, formatIsoShort(p.lastActiveAt)),
-                      ),
-                    ),
-              ),
-            ),
-          scopeTab === 'session' &&
-            h(
-              'table',
-              { className: 'cr-table' },
-              h(
-                'thead',
-                null,
-                h(
-                  'tr',
-                  null,
-                  h('th', null, '根会话 ID'),
-                  h('th', null, '项目'),
-                  h('th', null, '角色拆分 (L/S/D/Dr)'),
-                  h('th', null, '涉及模型'),
-                  h('th', null, '总 Token'),
-                  h('th', null, '最近活跃'),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
-                summary.bySession.length === 0
-                  ? h('tr', null, h('td', { colSpan: 6, className: 'cr-muted' }, '暂无按会话统计数据。'))
-                  : summary.bySession.map((s) =>
-                      h(
-                        'tr',
-                        { key: s.rootSessionId },
-                        h('td', { style: { fontFamily: 'monospace', fontSize: '11px' } }, s.rootSessionId.slice(0, 14)),
-                        h('td', { title: s.projectRoot }, s.projectName),
+                  summary.byModel.length === 0
+                    ? h('tr', null, h('td', { colSpan: 7, className: 'cr-muted' }, '暂无消耗数据，运行会话后将自动记录。'))
+                    : summary.byModel.map((m) =>
                         h(
-                          'td',
-                          { className: 'cr-muted' },
-                          `${formatTokenCount(s.roles.lead)} / ${formatTokenCount(s.roles.spec)} / ${formatTokenCount(s.roles.dev)} / ${formatTokenCount(s.roles.drift)}`,
+                          'tr',
+                          { key: `${m.provider}/${m.model}` },
+                          h('td', null, `${m.provider}/${m.model}`),
+                          h('td', null, String(m.calls)),
+                          h('td', null, formatTokenCount(m.inputTokens)),
+                          h('td', null, formatTokenCount(m.cacheReadTokens)),
+                          h('td', null, formatTokenCount(m.outputTokens)),
+                          h('td', null, h('strong', null, formatTokenCount(m.totalTokens))),
+                          h('td', null, `${m.sharePct}%`),
                         ),
-                        h('td', { className: 'cr-muted', style: { fontSize: '11px' } }, s.models.slice(0, 2).join(', ') || '—'),
-                        h('td', null, `${formatTokenCount(s.totalTokens)} (${s.sharePct}%)`),
-                        h('td', { className: 'cr-muted' }, formatIsoShort(s.lastActiveAt)),
                       ),
-                    ),
+                ),
               ),
-            ),
+            scopeTab === 'project' &&
+              h(
+                'table',
+                { className: 'cr-table' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    h('th', null, '项目'),
+                    h('th', null, '调用'),
+                    h('th', null, '主会话'),
+                    h('th', null, 'Spec'),
+                    h('th', null, 'Dev'),
+                    h('th', null, 'Drift'),
+                    h('th', null, '总计'),
+                    h('th', null, '最近活跃'),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  summary.byProject.length === 0
+                    ? h('tr', null, h('td', { colSpan: 8, className: 'cr-muted' }, '暂无按项目统计数据。'))
+                    : summary.byProject.map((p) =>
+                        h(
+                          'tr',
+                          { key: p.projectId },
+                          h('td', { title: p.projectRoot }, h('strong', null, p.projectName)),
+                          h('td', null, String(p.calls)),
+                          h('td', null, formatTokenCount(p.roles.lead)),
+                          h('td', null, formatTokenCount(p.roles.spec)),
+                          h('td', null, formatTokenCount(p.roles.dev)),
+                          h('td', null, formatTokenCount(p.roles.drift)),
+                          h('td', null, `${formatTokenCount(p.totalTokens)} (${p.sharePct}%)`),
+                          h('td', { className: 'cr-muted' }, formatIsoShort(p.lastActiveAt)),
+                        ),
+                      ),
+                ),
+              ),
+            scopeTab === 'session' &&
+              h(
+                'table',
+                { className: 'cr-table' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    h('th', null, '项目'),
+                    h('th', null, '会话'),
+                    h('th', null, '主会话 / Spec / Dev / Drift'),
+                    h('th', null, '主要模型'),
+                    h('th', null, '总计'),
+                    h('th', null, '最近活跃'),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  summary.bySession.length === 0
+                    ? h('tr', null, h('td', { colSpan: 6, className: 'cr-muted' }, '暂无按会话统计数据。'))
+                    : summary.bySession.map((s) =>
+                        h(
+                          'tr',
+                          { key: s.rootSessionId },
+                          h('td', { title: s.projectRoot }, h('strong', null, s.projectName)),
+                          h('td', { style: { fontFamily: 'var(--cr-font-mono)', fontSize: '11px' }, title: s.rootSessionId }, `#${s.rootSessionId.slice(0, 8)}`),
+                          h(
+                            'td',
+                            { className: 'cr-muted' },
+                            `${formatTokenCount(s.roles.lead)} / ${formatTokenCount(s.roles.spec)} / ${formatTokenCount(s.roles.dev)} / ${formatTokenCount(s.roles.drift)}`,
+                          ),
+                          h('td', { className: 'cr-muted', style: { fontSize: '11px' } }, s.models.slice(0, 2).join(', ') || '—'),
+                          h('td', null, `${formatTokenCount(s.totalTokens)} (${s.sharePct}%)`),
+                          h('td', { className: 'cr-muted' }, formatIsoShort(s.lastActiveAt)),
+                        ),
+                      ),
+                ),
+              ),
+          ),
         ),
       ),
   )
 }
 
 const CONTROL_PAGES = [
-  { value: 'config', label: '角色与模型配置' },
-  { value: 'analytics', label: 'Token 消耗分析' },
+  { value: 'config', label: '角色与模型' },
+  { value: 'analytics', label: '用量统计' },
   { value: 'reviews', label: '提案审阅' },
   { value: 'archives', label: '规范档案' },
 ] as const
@@ -764,7 +779,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
 
   React.useEffect(() => {
     if (!saveNotice || saveNotice.isError) return
-    const timer = setTimeout(() => setSaveNotice(null), 3000)
+    const timer = setTimeout(() => setSaveNotice(null), 2600)
     return () => clearTimeout(timer)
   }, [saveNotice])
 
@@ -773,7 +788,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
     setSaveNotice(null)
     try {
       await mutateSharedState(payload)
-      setSaveNotice({ text: '设置已保存并生效', isError: false })
+      setSaveNotice({ text: '已保存', isError: false })
     } catch (err) {
       setSaveNotice({ text: `保存失败：${err instanceof Error ? err.message : String(err)}`, isError: true })
     } finally {
@@ -795,23 +810,28 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
       h(
         'div',
         { className: 'cr-title-group' },
-        h(CodeRulerSidebarIcon, { size: 22 }),
-        h('h1', { className: 'cr-title' }, 'CodeRuler 角色协作与治理中心'),
-        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.11'}`),
+        h(CodeRulerSidebarIcon, { size: 20 }),
+        h('h1', { className: 'cr-title' }, 'CodeRuler'),
+        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.12'}`),
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
-        'select',
-        {
-          className: 'cr-select cr-page-select',
-          'aria-label': 'CodeRuler 页面',
-          value: activeTab,
-          onChange: (event: { currentTarget: HTMLSelectElement }) => {
-            const selected = visiblePages.find(({ value }) => value === event.currentTarget.value)
-            if (selected) setActiveTab(selected.value)
-          },
-        },
-        visiblePages.map(({ value, label }) => h('option', { key: value, value }, label)),
+        'div',
+        { className: 'cr-tabs', role: 'tablist', 'aria-label': 'CodeRuler 视图切换' },
+        visiblePages.map(({ value, label }) =>
+          h(
+            'button',
+            {
+              key: value,
+              type: 'button',
+              role: 'tab',
+              'aria-selected': activeTab === value,
+              className: `cr-tab${activeTab === value ? ' is-active' : ''}`,
+              onClick: () => setActiveTab(value),
+            },
+            label,
+          ),
+        ),
       ),
     ),
     h(
@@ -824,9 +844,14 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         tabIndex: 0,
       },
       snap.error &&
-        h('div', { className: 'cr-card', style: { borderColor: '#dc2626', color: '#dc2626' } }, `连接服务异常：${snap.error}`),
+        h('div', { className: 'cr-card', style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)' } }, `连接服务异常：${snap.error}`),
       !snap.state
-        ? h('div', { className: 'cr-card cr-muted' }, snap.loading ? '正在加载 CodeRuler 配置...' : '未能加载配置。')
+        ? h(
+            'div',
+            { className: 'cr-card', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', { className: 'cr-skeleton', style: { width: '32%' } }),
+            h('div', { className: 'cr-skeleton', style: { width: '78%' } }),
+          )
         : activeTab === 'config'
           ? h(RoleConfigSection, { state: snap.state, saving, onSave: handleSave })
           : activeTab === 'analytics'
@@ -871,7 +896,12 @@ export function CodeRulerBundleConfig() {
   }
 
   if (!snap.state) {
-    return h('div', { className: 'cr-embed cr-muted' }, '正在加载 CodeRuler 插件设置...')
+    return h(
+      'div',
+      { className: 'cr-embed', style: { display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px' } },
+      h('div', { className: 'cr-skeleton', style: { width: '40%' } }),
+      h('div', { className: 'cr-skeleton', style: { width: '85%' } }),
+    )
   }
 
   return h(

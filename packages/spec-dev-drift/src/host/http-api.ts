@@ -239,7 +239,7 @@ export function registerCodeRulerHttpApi(
       const snapshot = settings.getControlPlaneSnapshot(projectRoot)
       const providers = await loadCatalogGroups(resolveHostService(ctx, 'llm'))
       return {
-        version: '0.2.11',
+        version: '0.2.12',
         preferences: snapshot.preferences,
         roles: snapshot.roles,
         catalog: { providers },
