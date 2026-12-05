@@ -36,6 +36,7 @@
   "scripts": {
     "test": "node --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "lint:agent-text": "node ../../tools/agent-text-lint.mjs",
     "build": "tsc -p tsconfig.build.json && node ../../tools/build-client.mjs",
     "pack": "npm run build && npm pack --pack-destination ../../.lab/artifacts",
     "pack:release": "node ../../tools/pack-release.mjs"

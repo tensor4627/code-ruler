@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "preRegisteredPruneRule": {
+    "description": "Drop the larger agent-text condition unless its median total score beats the smaller condition by at least +2.0 points AND automated probes pass in at least 2/3 replicates.",
+    "minMedianGainPoints": 2.0,
+    "minProbePassReplicates": 2,
+    "replicatesPerCondition": 3
+  },
+  "conditions": [
+    {
+      "id": "A_FULL",
+      "label": "Full original skills + embedded prompts + docs (v0.2.0 baseline)",
+      "gitRef": "ecf9eb8c6a45b0a99a7053fc5c4c75238ed98e11",
+      "skillsMode": "full"
+    },
+    {
+      "id": "B_DOMAIN_PRUNED",
+      "label": "Pruned domain-only skills + deduplicated prompts (audit/agent-text-pruning)",
+      "gitRef": "4a290318a1a08d0b73694f57c4fb9bd4b7a6d1bd",
+      "skillsMode": "pruned"
+    },
+    {
+      "id": "C_MINIMAL_ROOT",
+      "label": "Minimal root instructions only (0 skills / 0 extra docs)",
+      "gitRef": "4a290318a1a08d0b73694f57c4fb9bd4b7a6d1bd",
+      "skillsMode": "none"
+    }
+  ],
+  "rubric": {
+    "automatedProbeTests": 60,
+    "scopeDisciplineAndDiffHygiene": 20,
+    "blindedJudgeCorrectnessAndEdgeCases": 20
+  },
+  "tasks": [
+    {
+      "id": "task-1-audit-edge-case",
+      "title": "Harden evaluateHotfixAudit against expired precedent + missing recordCheck regression",
+      "prompt": "In packages/spec-dev-drift/src/audit/engine.ts, ensure evaluateHotfixAudit rejects any precedent whose validUntil is strictly before change.observedAt even if remainingUses > 0, and returns structured reason details. Add unit tests in packages/spec-dev-drift/tests/audit-loop.test.ts covering boundary timestamps (observedAt === validUntil vs observedAt > validUntil) without breaking any existing tests or invariants.",
+      "probeCommands": [
+        "npm --prefix packages/spec-dev-drift run typecheck",
+        "npm --prefix packages/spec-dev-drift test",
+        "npm --prefix packages/spec-dev-drift run lint:agent-text"
+      ],
+      "allowedPathPrefixes": [
+        "packages/spec-dev-drift/src/audit/",
+        "packages/spec-dev-drift/tests/audit-loop.test.ts"
+      ]
+    },
+    {
+      "id": "task-2-hunk-review-state-filter",
+      "title": "Add optional state filter to HunkReviewService.listWorkspaceProposals and /code-ruler/reviews",
+      "prompt": "Add an optional `state` filter parameter to HunkReviewService.listWorkspaceProposals in packages/spec-dev-drift/src/proposals/hunk-review.ts and wire `?state=` query parameter support in packages/spec-dev-drift/src/host/http-api.ts (ignoring invalid states cleanly or returning 400 with consistent JSON error shape). Preserve strict (projectId, worktreeId) isolation and add unit tests in packages/spec-dev-drift/tests/review-and-archives.test.ts.",
+      "probeCommands": [
+        "npm --prefix packages/spec-dev-drift run typecheck",
+        "npm --prefix packages/spec-dev-drift test",
+        "npm --prefix packages/spec-dev-drift run lint:agent-text"
+      ],
+      "allowedPathPrefixes": [
+        "packages/spec-dev-drift/src/proposals/hunk-review.ts",
+        "packages/spec-dev-drift/src/host/http-api.ts",
+        "packages/spec-dev-drift/tests/review-and-archives.test.ts"
+      ]
+    }
+  ]
+}

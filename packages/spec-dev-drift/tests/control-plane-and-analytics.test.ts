@@ -10,6 +10,7 @@ import { RoleSettingsService } from '../src/config/role-settings.ts'
 import { computePathId } from '../src/core/digest.ts'
 import { registerSddCommand } from '../src/host/commands.ts'
 import { registerAutoDispatch } from '../src/host/dispatch.ts'
+import { recordReviewFocus } from '../src/host/review-focus.ts'
 import type {
   DshCommandDefinition,
   DshHttpIncomingRequest,
@@ -184,9 +185,15 @@ test('registerAutoDispatch toggles prompt section, routes depth-1 primary vs dep
       options: { provider: 'openai-codex', model: 'gpt-5', subagentDepth: 0 },
     }
 
-    // 1. Disabled by default -> system prompt section emits ''
+    // 1. Review marker help follows the focused session even with auto-dispatch disabled.
     const renderFn = spSections[0].text as (ctx: any) => string
     assert.equal(renderFn({ agent: rootAgent }), '')
+    recordReviewFocus(rootAgent.session.id, 'SP-focused')
+    const reviewPrompt = renderFn({ agent: rootAgent })
+    assert.match(reviewPrompt, /sdd_review_markers/)
+    assert.doesNotMatch(reviewPrompt, /sdd_dispatch/)
+    const unfocusedAgent = { ...rootAgent, id: 'sess-unfocused', session: { ...rootAgent.session, id: 'sess-unfocused' } }
+    assert.equal(renderFn({ agent: unfocusedAgent }), '')
 
     // 2. Enable autoDispatch + configure dev primary & dev subagent models
     const settings = new RoleSettingsService(db)
@@ -195,8 +202,8 @@ test('registerAutoDispatch toggles prompt section, routes depth-1 primary vs dep
     settings.setProfileSubagentOverride('dev', { mode: 'explicit', provider: 'google', model: 'gemini-2.5-flash' })
 
     const activePrompt = renderFn({ agent: rootAgent })
-    assert.match(activePrompt, /CodeRuler 自动角色派发已启用/)
-    assert.match(activePrompt, /sdd_dispatch/)
+    for (const role of ['spec', 'dev', 'drift']) assert.ok(activePrompt.includes(`sdd_dispatch(role="${role}")`))
+    assert.match(activePrompt, /sdd_review_markers/)
 
     // 3. Depth 0 root dispatches dev (tier=primary, maxDepth=2)
     const res1 = (await dispatchTool.execute(
@@ -249,6 +256,7 @@ test('registerAutoDispatch toggles prompt section, routes depth-1 primary vs dep
     assert.equal(resDrift.ok, true)
     assert.equal(resDrift.preset, 'sdd-drift-readonly')
     assert.equal(activations[2].maxDepth, 1)
+    assert.match((activations[2].prompt as { text: string }[])[0].text, /sdd_submit_audit/)
 
     const driftAgent = {
       id: resDrift.childId,
@@ -263,6 +271,13 @@ test('registerAutoDispatch toggles prompt section, routes depth-1 primary vs dep
     )) as any
     assert.equal(resDriftNested.ok, false)
     assert.equal(resDriftNested.error, 'DRIFT_READONLY_DENIED')
+
+    const resSpec = (await dispatchTool.execute(
+      { role: 'spec', description: 'Draft a proposal', prompt: 'Clarify the review contract' },
+      { callId: 'c6', name: 'sdd_dispatch', arguments: {}, agent: rootAgent, signal: new AbortController().signal },
+    )) as any
+    assert.equal(resSpec.ok, true)
+    assert.match((activations[3].prompt as { text: string }[])[0].text, /sdd_propose.*sdd_request_review/)
 
     dispose()
   } finally {
