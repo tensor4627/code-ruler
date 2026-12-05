@@ -8,7 +8,6 @@ import {
   type ArchiveCategoryDto,
   type ArchiveDocDetailDto,
   type ArchiveDocSummaryDto,
-  type ArchiveOutlineDto,
   type ArchivePrecedentDto,
   type ArchivesResponseDto,
 } from './api.ts'
@@ -23,7 +22,7 @@ import {
   XIcon,
 } from './icons.ts'
 import { isMarkdownReviewPath } from './markdown-revision-preview.ts'
-import { SafeMarkdownView } from './markdown-view.ts'
+import { parseSafeMarkdown, SafeMarkdownView } from './markdown-view.ts'
 import { formatIsoShort, h, isPrimarySubmitShortcut, primaryModifierLabel, React, type ClientContext } from './runtime.ts'
 import { SegmentedControl } from './segmented-control.ts'
 
@@ -204,6 +203,14 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const activeDoc = selection?.kind === 'doc' && data?.activeDocument?.path === selection.path
     ? data.activeDocument
     : null
+  const markdownSource = activeDoc && rightTab === 'content' && isMarkdownReviewPath(activeDoc.path)
+    ? activeDoc.content
+    : null
+  const markdown = React.useMemo(
+    () => markdownSource === null ? null : parseSafeMarkdown(markdownSource, true),
+    [markdownSource],
+  )
+  const outline = markdown?.headings ?? activeDoc?.outline
   const editKey = activeDoc ? JSON.stringify([data?.projectRoot ?? activeProjectRoot, activeDoc.path]) : null
   const editDraft = editKey ? editDrafts[editKey] : undefined
   const editFields = editDraft ?? (activeDoc ? documentEditFields(activeDoc) : null)
@@ -218,6 +225,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const selectItem = React.useCallback((item: SelectedArchiveItem | null) => {
     archiveView.current.selection = item
     setSelection(item)
+    setActiveTocLine(null)
   }, [])
 
   const loadArchives = React.useCallback(
@@ -290,12 +298,12 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   }, [promptModal, newDocOpen])
 
   React.useEffect(() => {
-    if (rightTab !== 'content' || !activeDoc || activeDoc.outline.length === 0 || typeof IntersectionObserver === 'undefined') return
+    if (rightTab !== 'content' || !outline?.length || typeof IntersectionObserver === 'undefined') return
     const root = archiveMainRef.current
     if (!root) return
-    const targets = activeDoc.outline
-      .map((item) => ({ line: item.line, el: root.querySelector<HTMLElement>(`#cr-doc-line-${item.line}`) }))
-      .filter((entry): entry is { line: number; el: HTMLElement } => Boolean(entry.el))
+    const targets = outline
+      .map(({ line }) => root.querySelector<HTMLElement>(`#cr-doc-line-${line}`))
+      .filter((element) => element !== null)
     if (targets.length === 0) return
     const visible = new Set<number>()
     const observer = new IntersectionObserver(
@@ -312,9 +320,9 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       },
       { root, rootMargin: '0px 0px -65% 0px', threshold: 0 },
     )
-    for (const { el } of targets) observer.observe(el)
+    for (const element of targets) observer.observe(element)
     return () => observer.disconnect()
-  }, [rightTab, activeDoc, docViewMode])
+  }, [rightTab, outline, docViewMode])
 
   const updateEditFields = (patch: Partial<ArchiveEditFields>) => {
     if (!editKey || !editFields) return
@@ -515,14 +523,14 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       : null
 
   const docLines = React.useMemo(
-    () => (activeDoc?.content !== null && activeDoc?.content !== undefined ? activeDoc.content.split(/\r?\n/) : []),
+    () => activeDoc?.content?.split(/\r\n?|\n/) ?? [],
     [activeDoc?.content],
   )
 
   const totalEntries = (data?.documents.length ?? 0) + (data?.precedents.length ?? 0) + (data?.cases.length ?? 0)
   const totalPrecedentAndCases = (data?.precedents.length ?? 0) + (data?.cases.length ?? 0)
   const showProjectPicker = !detectedCwd && Boolean(data && data.knownProjects.length > 0)
-  const hasToc = Boolean(activeDoc && rightTab === 'content' && activeDoc.outline.length > 0)
+  const hasToc = rightTab === 'content' && Boolean(outline?.length)
 
   return h(
     'div',
@@ -881,14 +889,15 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                 { key: 'content', className: `cr-archive-doc-grid cr-view-enter${hasToc && tocOpen ? '' : ' no-toc'}` },
                 hasToc &&
                   tocOpen &&
+                  outline &&
                   h(
                     'aside',
                     { className: 'cr-toc-rail', 'aria-label': '条款目录' },
-                    h('div', { className: 'cr-toc-title' }, h('span', null, `条款目录 (${activeDoc.outline.length})`)),
+                    h('div', { className: 'cr-toc-title' }, h('span', null, `条款目录 (${outline.length})`)),
                     h(
                       'div',
                       { className: 'cr-outline-list' },
-                      activeDoc.outline.map((item: ArchiveOutlineDto, idx: number) =>
+                      outline.map((item, idx) =>
                         h(
                           'div',
                           {
@@ -917,11 +926,11 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                               },
                               title: item.heading,
                               onClick: () => {
+                                const el = archiveMainRef.current?.querySelector<HTMLElement>(`#cr-doc-line-${item.line}`)
+                                if (!el) return
                                 setHighlightLine(item.line)
-                                const el =
-                                  archiveMainRef.current?.querySelector<HTMLElement>(`#cr-doc-line-${item.line}`) ??
-                                  (typeof document !== 'undefined' ? document.getElementById(`cr-doc-line-${item.line}`) : null)
-                                el?.scrollIntoView({
+                                setActiveTocLine(item.line)
+                                el.scrollIntoView({
                                   behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
                                   block: 'center',
                                 })
@@ -977,10 +986,10 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                   ),
                 activeDoc.content === null
                   ? h('div', { className: 'cr-card cr-muted' }, '该文档尚未写入磁盘，请切换到「编辑」或先在审阅中批准提案。')
-                  : isMarkdownReviewPath(activeDoc.path) && docViewMode === 'rendered'
+                  : markdown && docViewMode === 'rendered'
                     ? h(SafeMarkdownView, {
                         source: activeDoc.content,
-                        anchorHeadings: true,
+                        parsed: markdown,
                         highlightLine,
                       })
                     : h(

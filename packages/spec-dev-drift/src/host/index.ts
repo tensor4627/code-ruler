@@ -5,6 +5,7 @@ import { registerSddCommand } from './commands.ts'
 import { registerAutoDispatch } from './dispatch.ts'
 import { resolveHostService, type DshPluginContext } from './dsh-types.ts'
 import { registerCodeRulerHttpApi } from './http-api.ts'
+import type { M0DiagnosticsController } from './m0-diagnostics.ts'
 import { registerSddTools } from './tools.ts'
 import { TrustedApprovalAdapter } from './trusted-approval.ts'
 
@@ -13,6 +14,8 @@ export const inject = ['commands'] as const
 
 export function apply(ctx: DshPluginContext): void {
   let storage: StateDatabase | null = null
+  let diagnostics: M0DiagnosticsController | undefined
+  let disposed = false
   const approval = new TrustedApprovalAdapter()
   const fallbackDisposers: Array<() => void> = []
 
@@ -24,6 +27,7 @@ export function apply(ctx: DshPluginContext): void {
   }
 
   const cleanup = (): void => {
+    disposed = true
     while (fallbackDisposers.length > 0) {
       const dispose = fallbackDisposers.pop()
       try {
@@ -32,6 +36,8 @@ export function apply(ctx: DshPluginContext): void {
         // Ignore disposer errors during host teardown.
       }
     }
+    diagnostics?.close()
+    diagnostics = undefined
     if (storage) {
       storage.close()
       storage = null
@@ -76,4 +82,22 @@ export function apply(ctx: DshPluginContext): void {
 
   // 6. Mount authenticated HTTP routes (/code-ruler/state, /code-ruler/analytics, ...)
   fallbackDisposers.push(registerCodeRulerHttpApi(ctx, getStorage))
+
+  if (process.env.SDD_M0_DIAGNOSTICS === '1') {
+    fallbackDisposers.push(
+      ctx.commands.register({
+        name: 'sdd-m0-store',
+        description: 'M0 持久化、可信确认与只读审计诊断（仅在 SDD_M0_DIAGNOSTICS=1 时启用）。',
+        input: { hint: 'selftest | crash-after-decision | crash-after-file | recover | status | auth-demo | auth-demo-stale | drift-audit-probe' },
+        handler: async (invocation) => {
+          if (!diagnostics) {
+            const { M0DiagnosticsController } = await import('./m0-diagnostics.ts')
+            if (disposed) return { kind: 'error', text: 'CodeRuler 已卸载。' }
+            diagnostics ??= new M0DiagnosticsController()
+          }
+          return diagnostics.handleInvocation(ctx, invocation)
+        },
+      }),
+    )
+  }
 }

@@ -6,7 +6,7 @@ import test from 'node:test'
 import type { DshCommandDefinition, DshSkillProvider, DshToolDefinition } from '../src/host/dsh-types.ts'
 import { apply, inject, name } from '../src/host/index.ts'
 
-test('host exports match cordis.patch.yml and registers /sdd + skills + non-authorizing tools', async () => {
+test('host exports match cordis.patch.yml, registers /sdd + skills + non-authorizing tools, and gates sdd-m0-store', async () => {
   const manifest = JSON.parse(
     readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
   ) as { name: string; dsh: { bundle: { patch: string } }; exports: Record<string, string> }
@@ -22,50 +22,118 @@ test('host exports match cordis.patch.yml and registers /sdd + skills + non-auth
   assert.ok(patch.includes('spec-dev-drift/drift-guard'))
   assert.equal(manifest.exports['./drift-guard'], './dist/roles/drift-guard.js')
 
-  const defaultCommands: DshCommandDefinition[] = []
-  const registeredTools: DshToolDefinition[] = []
-  let registeredSkillProvider: DshSkillProvider | null = null
+  const prevDiag = process.env.SDD_M0_DIAGNOSTICS
+  const prevDataDir = process.env.SDD_DATA_DIR
+  const tempData = mkdtempSync(join(tmpdir(), 'sdd-host-'))
 
-  apply({
-    commands: {
-      register(def) {
-        defaultCommands.push(def)
-        return () => {}
-      },
-    },
-    skills: {
-      registerProvider(factory) {
-        registeredSkillProvider = factory()
-        return () => {}
-      },
-    },
-    tools: {
-      register(def) {
-        registeredTools.push(def)
-        return () => {}
-      },
-      guard: () => () => {},
-    },
-  })
+  try {
+    // 1. Default mode: registers /sdd only (no M0 diagnostic command), plus skills & tools when present
+    delete process.env.SDD_M0_DIAGNOSTICS
+    const defaultCommands: DshCommandDefinition[] = []
+    const registeredTools: DshToolDefinition[] = []
+    let registeredSkillProvider: DshSkillProvider | null = null
 
-  assert.deepEqual(
-    defaultCommands.map((c) => c.name),
-    ['sdd'],
-  )
-  assert.ok(registeredSkillProvider)
-  const toolNames = registeredTools.map((t) => t.name)
-  assert.deepEqual(toolNames, [
-    'sdd_review_markers',
-    'sdd_status',
-    'sdd_propose',
-    'sdd_request_review',
-    'sdd_record_case',
-    'sdd_query_cases',
-    'sdd_submit_audit',
-  ])
-  // Model tools must NEVER expose authorization or applyApproved
-  assert.equal(toolNames.includes('sdd_decide'), false)
-  assert.equal(toolNames.includes('sdd_apply'), false)
+    apply({
+      commands: {
+        register(def) {
+          defaultCommands.push(def)
+          return () => {}
+        },
+      },
+      skills: {
+        registerProvider(factory) {
+          registeredSkillProvider = factory()
+          return () => {}
+        },
+      },
+      tools: {
+        register(def) {
+          registeredTools.push(def)
+          return () => {}
+        },
+        guard: () => () => {},
+      },
+    })
+
+    assert.deepEqual(
+      defaultCommands.map((c) => c.name),
+      ['sdd'],
+    )
+    assert.ok(registeredSkillProvider)
+    const toolNames = registeredTools.map((t) => t.name)
+    assert.deepEqual(toolNames, [
+      'sdd_review_markers',
+      'sdd_status',
+      'sdd_propose',
+      'sdd_request_review',
+      'sdd_record_case',
+      'sdd_query_cases',
+      'sdd_submit_audit',
+    ])
+    // Model tools must NEVER expose authorization or applyApproved
+    assert.equal(toolNames.includes('sdd_decide'), false)
+    assert.equal(toolNames.includes('sdd_apply'), false)
+
+    // 2. Diagnostic mode: registers sdd + sdd-m0-store, rejects unknown subcommands, runs selftest & status
+    process.env.SDD_M0_DIAGNOSTICS = '1'
+    process.env.SDD_DATA_DIR = tempData
+    const diagCommands: DshCommandDefinition[] = []
+    let disposeHost: (() => void) | null = null
+    apply({
+      commands: {
+        register(def) {
+          diagCommands.push(def)
+          return () => {}
+        },
+      },
+      effect(cb) {
+        const d = cb()
+        if (typeof d === 'function') {
+          disposeHost = d
+        }
+      },
+    })
+    assert.deepEqual(
+      diagCommands.map((c) => c.name),
+      ['sdd', 'sdd-m0-store'],
+    )
+    assert.ok(disposeHost)
+
+    const diagCmd = diagCommands.find((c) => c.name === 'sdd-m0-store')!
+    const fakeInvocation = (rawInput: string) => ({
+      commandId: 'cmd-test',
+      agent: {},
+      rawInput,
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+
+    const badEmpty = await diagCmd.handler(fakeInvocation(''))
+    assert.equal(badEmpty.kind, 'error')
+    const badArg = await diagCmd.handler(fakeInvocation(' ../etc/passwd'))
+    assert.equal(badArg.kind, 'error')
+
+    const selfRes = await diagCmd.handler(fakeInvocation(' selftest'))
+    assert.equal(selfRes.kind, 'success')
+    const parsedSelf = JSON.parse(selfRes.text!) as { status: string; conflictRejected: boolean; reopenedState: string }
+    assert.equal(parsedSelf.status, 'passed')
+    assert.equal(parsedSelf.conflictRejected, true)
+    assert.equal(parsedSelf.reopenedState, 'applied')
+
+    const statusRes = await diagCmd.handler(fakeInvocation('status'))
+    assert.equal(statusRes.kind, 'success')
+    const parsedStatus = JSON.parse(statusRes.text!) as { journalMode: string; counts: { appliedOps: number } }
+    assert.equal(parsedStatus.journalMode, 'wal')
+    assert.equal(parsedStatus.counts.appliedOps, 1)
+
+    ;(disposeHost as () => void)()
+  } finally {
+    if (prevDiag === undefined) delete process.env.SDD_M0_DIAGNOSTICS
+    else process.env.SDD_M0_DIAGNOSTICS = prevDiag
+    if (prevDataDir === undefined) delete process.env.SDD_DATA_DIR
+    else process.env.SDD_DATA_DIR = prevDataDir
+    rmSync(tempData, { recursive: true, force: true })
+  }
 })
 
 test('apply(ctx) never touches uninjected Cordis service getters directly and resolves via ctx.get/ctx.inject', async () => {

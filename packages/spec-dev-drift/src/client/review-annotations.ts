@@ -8,10 +8,13 @@ type AnnotationKind = 'mark' | 'note' | 'question'
 type Point = Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>
 
 export function numberedReviewAnnotations(annotations: readonly ReviewAnnotationDto[]) {
-  return annotations
-    .map((annotation, index) => ({ ...annotation, colorIndex: (annotation.colorIndex ?? index) % 8 }))
-    .filter(({ status }) => status === 'open' || status === 'queued' || status === 'processing')
-    .map((annotation, index) => ({ ...annotation, number: index + 1 }))
+  const entries: Array<ReviewAnnotationDto & { readonly colorIndex: number; readonly number: number }> = []
+  annotations.forEach((annotation, index) => {
+    if (annotation.status === 'open' || annotation.status === 'queued' || annotation.status === 'processing') {
+      entries.push({ ...annotation, colorIndex: (annotation.colorIndex ?? index) % 8, number: entries.length + 1 })
+    }
+  })
+  return entries
 }
 
 function positionPopup(rect: Point, width: number, height: number) {
@@ -53,9 +56,9 @@ export function useReviewAnnotations({
   const saves = React.useRef(new Map<string, Promise<void>>())
   const creating = React.useRef(false)
   const sending = React.useRef(false)
-  const entries = numberedReviewAnnotations(annotations)
-  const annotation = entries.find(({ annotationId }) => annotationId === popover?.id)
-  const question = entries.find(({ annotationId }) => annotationId === questionId)
+  const entries = React.useMemo(() => numberedReviewAnnotations(annotations), [annotations])
+  const annotation = popover ? entries.find(({ annotationId }) => annotationId === popover.id) : undefined
+  const question = questionId ? entries.find(({ annotationId }) => annotationId === questionId) : undefined
 
   React.useEffect(() => {
     setSelection(null)

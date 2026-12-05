@@ -875,7 +875,7 @@ export class ProposalService {
     }
   }
 
-  listProposals(binding: ProjectBinding): Array<{
+  listProposals(binding: ProjectBinding, order: 'creation' | 'recent' = 'creation'): Array<{
     readonly proposalId: string
     readonly title: string
     readonly currentRevision: number
@@ -884,6 +884,7 @@ export class ProposalService {
     readonly shortCode: string
   }> {
     const { projectId, worktreeId } = resolveBindingIds(binding)
+    const orderBy = order === 'recent' ? 'p.updated_at DESC, p.created_at DESC, p.rowid DESC' : 'p.created_at ASC'
     const rows = this.storage
       .stmt(
         `SELECT p.proposal_id, p.title, p.current_revision, r.state, r.review_digest, r.short_code
@@ -894,7 +895,7 @@ export class ProposalService {
           AND r.proposal_id = p.proposal_id
           AND r.revision = p.current_revision
          WHERE p.project_id = ? AND p.worktree_id = ?
-         ORDER BY p.created_at ASC`,
+         ORDER BY ${orderBy}`,
       )
       .all(projectId, worktreeId) as Array<{
       proposal_id: string

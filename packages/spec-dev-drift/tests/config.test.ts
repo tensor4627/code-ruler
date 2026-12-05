@@ -1,70 +1,57 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_UNCONFIGURED_CONFIG,
   loadProjectConfig,
   PROJECT_CONFIG_REL_PATH,
   saveProjectConfig,
+  type ProjectConfig,
 } from '../src/config/project-config.ts'
 
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../../..')
-
-test('project config loads example schema, stays read-only when absent, rejects escapes/privilege escalation, and saves explicitly', () => {
+test('project config stays read-only until saved and rejects escaping paths and execution fields', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sdd-cfg-'))
   try {
-    // 1. Missing config does not write anything to disk
+    const configPath = join(dir, PROJECT_CONFIG_REL_PATH)
     const missing = loadProjectConfig(dir)
-    assert.equal(missing.ok, true)
-    if (missing.ok) {
-      assert.equal(missing.configured, false)
-      assert.deepEqual(missing.config, DEFAULT_UNCONFIGURED_CONFIG)
-    }
-    assert.equal(existsSync(join(dir, PROJECT_CONFIG_REL_PATH)), false)
+    assert.ok(missing.ok)
+    assert.equal(missing.configured, false)
+    assert.deepEqual(missing.config, DEFAULT_UNCONFIGURED_CONFIG)
+    assert.equal(existsSync(dirname(configPath)), false)
 
-    // 2. Load handoff/implementation/project-config.example.json
-    const example = JSON.parse(
-      readFileSync(join(repoRoot, 'handoff/spec-dev-drift-plan-r2/implementation/project-config.example.json'), 'utf8'),
-    ) as unknown
-    const saved = saveProjectConfig(dir, example)
-    assert.equal(saved.ok, true)
-    const loaded = loadProjectConfig(dir)
-    assert.equal(loaded.ok, true)
-    if (loaded.ok) {
-      assert.equal(loaded.configured, true)
-      assert.deepEqual(loaded.config.specFiles, ['docs/product.md', 'docs/development.md'])
-      assert.deepEqual(loaded.config.approval.requiredFor, ['docs/product.md', 'docs/development.md'])
-    }
-
-    // 3. Reject path escaping project root
-    const badPath = saveProjectConfig(dir, {
+    const config: ProjectConfig = {
       schemaVersion: 1,
-      specFiles: ['../outside.md'],
-      approval: { requiredFor: [] },
-      auditOn: [],
-      verification: [],
-    })
-    assert.equal(badPath.ok, false)
+      specFiles: ['docs/product.md', 'docs/development.md'],
+      approval: { requiredFor: ['docs/product.md', 'docs/development.md'] },
+      auditOn: ['spec-meaning-change', 'permission-change'],
+      verification: [{ id: 'unit', description: 'Record unit test results' }],
+    }
+    const saved = saveProjectConfig(dir, config)
+    assert.ok(saved.ok)
+    assert.deepEqual(saved.config, config)
+    const originalBytes = readFileSync(configPath, 'utf8')
+    assert.deepEqual(JSON.parse(originalBytes), config)
+    assert.deepEqual(loadProjectConfig(dir), { ok: true, configured: true, configPath: saved.configPath, config })
 
-    // 4. Reject privilege escalation fields
-    mkdirSync(join(dir, '.dsh'), { recursive: true })
-    writeFileSync(
-      join(dir, PROJECT_CONFIG_REL_PATH),
-      JSON.stringify({
-        schemaVersion: 1,
-        specFiles: ['docs/product.md'],
-        approval: { requiredFor: [] },
-        auditOn: [],
-        verification: [{ id: 'unit', description: 'run tests' }],
-        shellCommand: 'rm -rf /',
-      }),
-      'utf8',
-    )
+    const badPath = saveProjectConfig(dir, { ...config, specFiles: ['../outside.md'] })
+    assert.ok(!badPath.ok)
+    assert.match(badPath.message, /specFiles contains invalid path/)
+
+    const verificationCommand = saveProjectConfig(dir, {
+      ...config,
+      verification: [{ ...config.verification[0], command: 'unexpected command' }],
+    })
+    assert.ok(!verificationCommand.ok)
+    assert.match(verificationCommand.message, /Forbidden field in verification entry: command/)
+    assert.equal(readFileSync(configPath, 'utf8'), originalBytes)
+
+    // A project config read from disk must not be able to add execution privileges.
+    writeFileSync(configPath, JSON.stringify({ ...config, shellCommand: 'unexpected command' }), 'utf8')
     const escalated = loadProjectConfig(dir)
-    assert.equal(escalated.ok, false)
+    assert.ok(!escalated.ok)
+    assert.match(escalated.message, /Forbidden privilege\/execution field.*shellCommand/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

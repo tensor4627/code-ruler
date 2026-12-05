@@ -1,97 +1,33 @@
 import type { ReviewFileDto } from './api.ts'
+import {
+  anchorReviewText,
+  createReviewTextIndex,
+  hasUniformSelectionStream,
+  reviewLineNumber,
+  reviewMarksInRange,
+  type ReviewTextAnchor,
+  type ReviewTextIndex,
+  type ReviewTextMark,
+} from './review-text-index.ts'
 import { h } from './runtime.ts'
 
-export type ReviewTextSide = 'old' | 'new'
-
-export interface ReviewTextAnchor {
-  readonly filePath: string
-  readonly lineSide: ReviewTextSide
-  readonly lineNumber: number
-  readonly endLineNumber: number
-  readonly startOffset: number
-  readonly endOffset: number
-  readonly quote: string
-  readonly hunkIndex: number | null
-}
-
-export interface ReviewTextMark extends ReviewTextAnchor {
-  readonly annotationId: string
-  readonly number: number
-  readonly colorIndex: number
-  readonly processing?: boolean
-  readonly discussion?: boolean
-}
-
-export interface ReviewTextIndex {
-  readonly file: ReviewFileDto
-  readonly side: ReviewTextSide
-  readonly source: string | null
-  readonly lineStarts: readonly number[]
-}
+export {
+  anchorReviewText,
+  createReviewTextIndex,
+  hasUniformSelectionStream,
+  reviewLineNumber,
+  type ReviewTextAnchor,
+  type ReviewTextIndex,
+  type ReviewTextMark,
+  type ReviewTextSide,
+} from './review-text-index.ts'
 
 export interface ReviewTextCharacter {
   readonly start: number
   readonly end: number
 }
 
-const indexes = new WeakMap<ReviewFileDto, Partial<Record<ReviewTextSide, ReviewTextIndex>>>()
 const SELECTABLE_TEXT = '.cr-review-selectable[data-cr-review-start]'
-
-export function createReviewTextIndex(file: ReviewFileDto, side: ReviewTextSide): ReviewTextIndex {
-  let index = indexes.get(file)
-  if (!index) {
-    index = {}
-    indexes.set(file, index)
-  }
-  const cached = index[side]
-  if (cached) return cached
-
-  const source = (side === 'old' ? file.beforeText : file.afterText)?.replace(/\r\n?/g, '\n') ?? null
-  const lineStarts = [0]
-  if (source !== null) {
-    for (let index = source.indexOf('\n'); index !== -1; index = source.indexOf('\n', index + 1)) {
-      lineStarts.push(index + 1)
-    }
-  }
-  const result = { file, side, source, lineStarts }
-  index[side] = result
-  return result
-}
-
-export function reviewLineNumber(index: ReviewTextIndex, offset: number): number {
-  let first = 0
-  let last = index.lineStarts.length
-  while (first + 1 < last) {
-    const middle = Math.floor((first + last) / 2)
-    if (index.lineStarts[middle] <= offset) first = middle
-    else last = middle
-  }
-  return first + 1
-}
-
-export function anchorReviewText(index: ReviewTextIndex, startOffset: number, endOffset: number): ReviewTextAnchor | null {
-  if (index.source === null || startOffset < 0 || endOffset > index.source.length || endOffset <= startOffset) return null
-  const quote = index.source.slice(startOffset, endOffset)
-  if (!quote.trim()) return null
-
-  const lineNumber = reviewLineNumber(index, startOffset)
-  const endLineNumber = reviewLineNumber(index, endOffset - 1)
-  const firstHunk = index.file.hunks.findIndex((hunk) => {
-    const start = index.side === 'old' ? hunk.oldStart : hunk.newStart
-    const length = index.side === 'old' ? hunk.oldCount : hunk.newCount
-    return length > 0 && start <= endLineNumber && start + length > lineNumber
-  })
-  return {
-    filePath: index.file.path,
-    lineSide: index.side,
-    lineNumber,
-    endLineNumber,
-    startOffset,
-    endOffset,
-    quote,
-    hunkIndex: firstHunk < 0 ? null : firstHunk,
-  }
-}
 
 function readLeafSelection(range: Range, leaf: HTMLElement) {
   if (!range.intersectsNode(leaf)) return null
@@ -119,14 +55,6 @@ function readLeafSelection(range: Range, leaf: HTMLElement) {
     start: map?.[2 * from] ?? start + from,
     end: map?.[2 * through - 1] ?? start + through,
   }
-}
-
-export function hasUniformSelectionStream(
-  pieces: readonly { readonly filePath?: string; readonly side?: string }[],
-): boolean {
-  const first = pieces[0]
-  if (!first || (first.side !== 'old' && first.side !== 'new') || !first.filePath) return false
-  return pieces.every((piece) => piece.filePath === first.filePath && piece.side === first.side)
 }
 
 function collectCandidateLeaves(scope: HTMLElement, range: Range): HTMLElement[] {
@@ -176,22 +104,23 @@ export function readReviewTextSelection(scope: HTMLElement, files: readonly Revi
 }
 
 const marksBySideCache = new WeakMap<readonly ReviewTextMark[], WeakMap<ReviewTextIndex, readonly ReviewTextMark[]>>()
+const noMarks: readonly ReviewTextMark[] = []
 
-export function reviewMarksForSide(index: ReviewTextIndex, marks: readonly ReviewTextMark[]): ReviewTextMark[] {
-  if (index.source === null || marks.length === 0) return []
+export function reviewMarksForSide(index: ReviewTextIndex, marks: readonly ReviewTextMark[]): readonly ReviewTextMark[] {
+  if (index.source === null || marks.length === 0) return noMarks
   let byIndex = marksBySideCache.get(marks)
   if (!byIndex) {
     byIndex = new WeakMap()
     marksBySideCache.set(marks, byIndex)
   }
   const cached = byIndex.get(index)
-  if (cached) return [...cached]
+  if (cached) return cached
 
   const source = index.source
   const matched = marks.filter((mark) => mark.filePath === index.file.path && mark.lineSide === index.side
     && source.slice(mark.startOffset, mark.endOffset) === mark.quote)
   byIndex.set(index, matched)
-  return [...matched]
+  return matched
 }
 
 interface MarkSpan {
@@ -266,6 +195,10 @@ export function renderLocatedReviewText(input: {
   const end = typeof positions === 'number' ? start + value.length : positions.at(-1)?.end
   if (start === undefined || end === undefined) return value
   const mapping = typeof positions === 'number' ? undefined : positions.flatMap(({ start, end }) => [start, end]).join(',')
+  const visibleMarks = reviewMarksInRange(marks, start, end)
+  const content = visibleMarks.length
+    ? markText(value, positions, visibleMarks, input.badge ?? ((mark) => mark.startOffset >= start))
+    : value
   return h('span', {
     key,
     className: 'cr-review-selectable',
@@ -277,7 +210,7 @@ export function renderLocatedReviewText(input: {
     'data-cr-review-end-line': reviewLineNumber(index, end - 1),
     'data-cr-review-map': mapping,
     'data-cr-review-source-line': input.sourceLine ? 'true' : undefined,
-  }, markText(value, positions, marks, input.badge ?? ((mark) => mark.startOffset >= start)))
+  }, content)
 }
 
 export function renderReviewSourceText(
@@ -294,20 +227,15 @@ export function renderReviewSourceText(
   if (start === undefined || !value || !index.source.startsWith(value, start)) return text || ' '
   const end = start + value.length
 
-  const lineMarks: ReviewTextMark[] = []
-  if (marks.length > 0) {
-    for (const mark of reviewMarksForSide(index, marks)) {
-      if (mark.endOffset > start && mark.startOffset < end) lineMarks.push(mark)
-    }
-    const alternateStart = alternateLineNumber ? alternateIndex?.lineStarts[alternateLineNumber - 1] : undefined
-    if (alternateIndex && alternateStart !== undefined) {
-      const alternateEnd = alternateStart + value.length
+  let lineMarks = reviewMarksForSide(index, marks)
+  const alternateStart = alternateLineNumber ? alternateIndex?.lineStarts[alternateLineNumber - 1] : undefined
+  if (marks.length > 0 && alternateIndex && alternateStart !== undefined) {
+    const alternate = reviewMarksInRange(reviewMarksForSide(alternateIndex, marks), alternateStart, alternateStart + value.length)
+    if (alternate.length > 0) {
       const delta = start - alternateStart
-      for (const mark of reviewMarksForSide(alternateIndex, marks)) {
-        if (mark.endOffset > alternateStart && mark.startOffset < alternateEnd) {
-          lineMarks.push({ ...mark, startOffset: mark.startOffset + delta, endOffset: mark.endOffset + delta })
-        }
-      }
+      lineMarks = reviewMarksInRange(lineMarks, start, end).concat(alternate.map((mark) => ({
+        ...mark, startOffset: mark.startOffset + delta, endOffset: mark.endOffset + delta,
+      })))
     }
   }
   return renderLocatedReviewText({ index, value, positions: start, marks: lineMarks, sourceLine: true })

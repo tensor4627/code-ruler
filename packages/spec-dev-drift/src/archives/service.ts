@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import {
   CaseService,
@@ -19,6 +19,7 @@ import {
   captureWorktreeSnapshot,
   normalizeWorktreeRelativePath,
   validateUtf8TextBytes,
+  type SnapshotResult,
 } from '../proposals/snapshot.ts'
 import type { RevisionState, StateDatabase } from '../storage/db.ts'
 
@@ -127,6 +128,68 @@ const MAX_DISCOVERED_FILES = 150
 const MAX_DOC_BYTES = 512 * 1024
 
 const CLAUSE_TAG_RE = /(?:\b(?:REQ|DEV|SPEC|PREC|CASE|RULE)-\d+(?:\.\d+)*\b|§\s*\d+(?:\.\d+)*)/i
+const HTML_BLOCK_TAG = /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[ \t]|\/?>|$)/i
+
+type ArchiveBinding = { readonly projectRoot: string; readonly worktreeRoot: string }
+type ArchiveLinks = Pick<ArchiveDocumentDetail, 'linkedCases' | 'linkedPrecedents'>
+type StoredArchiveDocument = Pick<ArchiveDocumentSummary, 'path' | 'category' | 'title' | 'description' | 'updatedAt'>
+interface ArchiveRevisionSummary {
+  count: number
+  pendingProposalId: string | null
+  readonly updatedAt: string
+  readonly proposalIds: Set<string>
+}
+
+function indexValue<K, V>(index: Map<K, V[]>, key: K, value: V): void {
+  const list = index.get(key)
+  if (list) list.push(value)
+  else index.set(key, [value])
+}
+
+function indexArchiveLinks(
+  documents: Iterable<readonly [path: string, proposalIds: Iterable<string>]>,
+  { cases, precedents }: Pick<ArchiveOverviewResult, 'cases' | 'precedents'>,
+): (path: string) => ArchiveLinks {
+  const knownPaths = new Set<string>()
+  const pathsByProposal = new Map<string, string[]>()
+  for (const [path, proposalIds] of documents) {
+    const key = path.toLowerCase()
+    knownPaths.add(key)
+    for (const id of proposalIds) indexValue(pathsByProposal, id, key)
+  }
+
+  const casesByPath = new Map<string, ArchiveCaseEntry[]>()
+  const pathsByCase = new Map<string, Set<string>>()
+  for (const entry of cases) {
+    const paths = new Set(
+      entry.graduatedProposalId === null ? undefined : pathsByProposal.get(entry.graduatedProposalId),
+    )
+    for (const value of [entry.anchors.file, entry.anchors.path]) {
+      if (typeof value !== 'string') continue
+      const key = value.replaceAll('\\', '/').toLowerCase()
+      if (knownPaths.has(key)) paths.add(key)
+    }
+    if (!paths.size) continue
+    pathsByCase.set(entry.caseId, paths)
+    for (const key of paths) indexValue(casesByPath, key, entry)
+  }
+
+  const precedentsByPath = new Map<string, PrecedentRecord[]>()
+  for (const entry of precedents) {
+    const paths = new Set<string>()
+    const target = entry.targetObject.toLowerCase()
+    if (knownPaths.has(target)) paths.add(target)
+    for (const id of entry.caseIds) {
+      for (const key of pathsByCase.get(id) ?? []) paths.add(key)
+    }
+    for (const key of paths) indexValue(precedentsByPath, key, entry)
+  }
+
+  return (path) => ({
+    linkedCases: casesByPath.get(path) ?? [],
+    linkedPrecedents: precedentsByPath.get(path) ?? [],
+  })
+}
 
 export function classifyArchivePath(relPath: string): ArchiveCategory {
   const lower = relPath.toLowerCase()
@@ -142,56 +205,64 @@ export function classifyArchivePath(relPath: string): ArchiveCategory {
   return 'governance_doc'
 }
 
-export function parseMarkdownOutline(text: string): ArchiveOutlineItem[] {
-  const items: ArchiveOutlineItem[] = []
-  const lines = text.split(/\r?\n/)
-  let fenceChar: '`' | '~' | null = null
-  let fenceLen = 0
+function htmlBlockEnd(line: string): RegExp | undefined {
+  const rawTag = /^<(script|pre|style|textarea)(?=[ \t>]|$)/i.exec(line)?.[1]
+  if (rawTag) return new RegExp(`</${rawTag}>`, 'i')
+  if (line.startsWith('<!--')) return /-->/
+  if (line.startsWith('<?')) return /\?>/
+  if (line.startsWith('<![CDATA[')) return /\]\]>/
+  if (/^<![A-Z]/.test(line)) return />/
+  if (HTML_BLOCK_TAG.test(line)) return /^[ \t]*$/
+}
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim()
-    if (fenceChar === null) {
-      const open = /^(`{3,}|~{3,})(.*)$/.exec(trimmed)
-      if (open) {
-        const ch = open[1][0] as '`' | '~'
-        if (ch === '~' || !open[2].includes('`')) {
-          fenceChar = ch
-          fenceLen = open[1].length
-          continue
-        }
-      }
-    } else {
-      const close = /^(`{3,}|~{3,})\s*$/.exec(trimmed)
-      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
-        fenceChar = null
-        fenceLen = 0
-      }
+function* markdownOutline(text: string): Generator<ArchiveOutlineItem> {
+  let lineNumber = 0
+  let fence = ''
+  let htmlEnd: RegExp | undefined
+  for (const [, rawLine] of text.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/g)) {
+    lineNumber += 1
+    // Four columns of indentation make this code, even if it resembles a fence.
+    const line = rawLine.replace(/^ {0,3}/, '')
+    if (fence) {
+      const close = /^(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1]
+      if (close?.startsWith(fence)) fence = ''
       continue
     }
-
-    const m = /^(#{1,4})\s+(.+?)(?:\s+#+\s*)?$/.exec(trimmed)
-    if (!m) continue
-    const level = m[1].length
-    const heading = m[2].trim()
-    const tagMatch = CLAUSE_TAG_RE.exec(heading)
-    items.push({
-      heading,
-      level,
-      line: i + 1,
-      clauseId: tagMatch ? tagMatch[0].replace(/\s+/g, '') : null,
-    })
+    if (htmlEnd) {
+      if (htmlEnd.test(line)) htmlEnd = undefined
+      continue
+    }
+    if (line.startsWith('<')) {
+      htmlEnd = htmlBlockEnd(line)
+      if (htmlEnd?.test(line)) htmlEnd = undefined
+      continue
+    }
+    if (line.startsWith('`') || line.startsWith('~')) {
+      const open = /^(`{3,}|~{3,})(.*)$/.exec(line)
+      if (open && (open[1][0] === '~' || !open[2].includes('`'))) fence = open[1]
+      continue
+    }
+    if (!line.startsWith('#')) continue
+    const match = /^(#{1,6})(?=[ \t]|$)(.*)$/.exec(line)
+    if (!match) continue
+    const heading = match[2].replace(/[ \t]+#+[ \t]*$/, '').trim()
+    if (!heading) continue
+    const tag = CLAUSE_TAG_RE.exec(heading)?.[0]
+    yield { heading, level: match[1].length, line: lineNumber, clauseId: tag?.replace(/\s+/g, '') ?? null }
   }
+}
 
-  return items
+export function parseMarkdownOutline(text: string): ArchiveOutlineItem[] {
+  return [...markdownOutline(text)]
 }
 
 function defaultTitleFromContentOrPath(relPath: string, content: string | null): string {
-  if (content) {
-    const outline = parseMarkdownOutline(content)
-    const firstH1 = outline.find((o) => o.level === 1) ?? outline[0]
-    if (firstH1) return firstH1.heading
+  let first: string | undefined
+  for (const item of markdownOutline(content ?? '')) {
+    if (item.level === 1) return item.heading
+    first ??= item.heading
   }
-  return basename(relPath) || relPath
+  return first ?? (basename(relPath) || relPath)
 }
 
 function projectNameFromRoot(projectRoot: string): string {
@@ -205,6 +276,40 @@ function hasAllowedDocExtension(name: string): boolean {
     if (lower.endsWith(ext)) return true
   }
   return false
+}
+
+function lineCount(content: string | null): number {
+  return content === null ? 0 : 1 + (content.match(/\r\n?|\n/g)?.length ?? 0)
+}
+
+function tryResolveWorktree(root: string): string | undefined {
+  try {
+    return realpathSync(root)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+  }
+}
+
+function findStoredDocument(
+  index: Map<string, StoredArchiveDocument[]>,
+  worktreeRoot: string,
+  path: string,
+): StoredArchiveDocument | undefined {
+  const group = index.get(path.toLowerCase())
+  if (!group) return undefined
+  const exact = group.find((entry) => entry.path === path)
+  if (exact) return exact
+  for (const entry of group) {
+    try {
+      if (realpathSync.native(join(worktreeRoot, path)) === realpathSync.native(join(worktreeRoot, entry.path))) {
+        return entry
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    }
+  }
 }
 
 export class ArchiveService {
@@ -275,12 +380,12 @@ export class ArchiveService {
   }
 
   private collectCandidatePaths(
-    binding: { readonly projectRoot: string; readonly worktreeRoot: string },
-    projectId: string,
-    worktreeId: string,
+    worktreeRoot: string,
     config: ProjectConfig,
     configured: boolean,
-    snapshotCache: Map<string, ReturnType<typeof captureWorktreeSnapshot>>,
+    revisionPaths: Iterable<string>,
+    storedPaths: Iterable<string>,
+    snapshot: (path: string) => SnapshotResult,
   ): string[] {
     const seenLower = new Map<string, string>()
     const addPath = (raw: string): void => {
@@ -292,30 +397,16 @@ export class ArchiveService {
       }
     }
 
-    for (const p of config.specFiles) addPath(p)
-    for (const p of config.approval.requiredFor) addPath(p)
+    for (const path of config.specFiles) addPath(path)
+    for (const path of config.approval.requiredFor) addPath(path)
     if (configured) addPath(PROJECT_CONFIG_REL_PATH)
-
-    const revFileRows = this.storage
-      .stmt(
-        `SELECT DISTINCT rf.path
-         FROM revision_files rf
-         JOIN revisions r ON r.revision_id = rf.revision_id
-         WHERE r.project_id = ? AND r.worktree_id = ?`,
-      )
-      .all(projectId, worktreeId) as Array<{ path: string }>
-    for (const r of revFileRows) addPath(r.path)
-
-    const metaRows = this.storage
-      .stmt(`SELECT path FROM archive_documents WHERE project_id = ?`)
-      .all(projectId) as Array<{ path: string }>
-    for (const r of metaRows) addPath(r.path)
+    for (const path of revisionPaths) addPath(path)
+    for (const path of storedPaths) addPath(path)
 
     // Bounded root governance files
     for (const name of ROOT_GOVERNANCE_FILES) {
-      const snap = captureWorktreeSnapshot(binding.worktreeRoot, name)
+      const snap = snapshot(name)
       if (snap.status === 'ok' && snap.exists && snap.bytes.byteLength <= MAX_DOC_BYTES) {
-        snapshotCache.set(snap.path.toLowerCase(), snap)
         addPath(snap.path)
       }
     }
@@ -324,7 +415,7 @@ export class ArchiveService {
     let discovered = 0
     const walkDir = (relDir: string, depth: number): void => {
       if (depth > 3 || discovered >= MAX_DISCOVERED_FILES) return
-      const absDir = join(binding.worktreeRoot, relDir)
+      const absDir = join(worktreeRoot, relDir)
       let entries
       try {
         const st = lstatSync(absDir)
@@ -350,9 +441,8 @@ export class ArchiveService {
         if (ent.isDirectory()) {
           walkDir(childRel, depth + 1)
         } else if (ent.isFile() && hasAllowedDocExtension(ent.name)) {
-          const snap = captureWorktreeSnapshot(binding.worktreeRoot, childRel)
+          const snap = snapshot(childRel)
           if (snap.status === 'ok' && snap.exists && snap.bytes.byteLength <= MAX_DOC_BYTES) {
-            snapshotCache.set(snap.path.toLowerCase(), snap)
             addPath(snap.path)
             discovered += 1
           }
@@ -366,10 +456,7 @@ export class ArchiveService {
     return [...seenLower.values()].sort((a, b) => a.localeCompare(b))
   }
 
-  private getStoredDocMetaMap(projectId: string): Map<
-    string,
-    { category: ArchiveCategory; title: string; description: string; updatedAt: string }
-  > {
+  private indexStoredDocuments(projectId: string): Map<string, StoredArchiveDocument[]> {
     const rows = this.storage
       .stmt(`SELECT path, category, title, description, updated_at FROM archive_documents WHERE project_id = ?`)
       .all(projectId) as Array<{
@@ -379,19 +466,17 @@ export class ArchiveService {
       description: string
       updated_at: string
     }>
-    const map = new Map<
-      string,
-      { category: ArchiveCategory; title: string; description: string; updatedAt: string }
-    >()
+    const index = new Map<string, StoredArchiveDocument[]>()
     for (const r of rows) {
-      map.set(r.path.toLowerCase(), {
+      indexValue(index, r.path.toLowerCase(), {
+        path: r.path,
         category: r.category,
         title: r.title,
         description: r.description,
         updatedAt: r.updated_at,
       })
     }
-    return map
+    return index
   }
 
   private listAllPrecedentsForProject(projectId: string): PrecedentRecord[] {
@@ -446,64 +531,39 @@ export class ArchiveService {
     }))
   }
 
-  private getAllFileRevisionHistories(
-    projectId: string,
-    worktreeId: string,
-  ): Map<string, ArchiveRevisionHistoryItem[]> {
+  private summarizeFileRevisions(projectId: string, worktreeId: string): Map<string, ArchiveRevisionSummary> {
     const rows = this.storage
       .stmt(
-        `SELECT rf.path, r.proposal_id, r.revision, p.title, r.state, r.short_code, r.rationale, r.evidence_version,
-                rf.op, r.created_at,
-                d.decision, d.decided_at, d.source_json,
-                ao.status AS apply_status
+        `SELECT rf.path, r.proposal_id, r.state, r.created_at
          FROM revision_files rf
          JOIN revisions r ON r.revision_id = rf.revision_id
-         JOIN proposals p ON p.project_id = r.project_id AND p.worktree_id = r.worktree_id AND p.proposal_id = r.proposal_id
-         LEFT JOIN decisions d ON d.revision_id = r.revision_id
-         LEFT JOIN apply_operations ao ON ao.decision_id = d.decision_id
          WHERE r.project_id = ? AND r.worktree_id = ?
          ORDER BY r.created_at DESC, r.revision DESC`,
       )
       .all(projectId, worktreeId) as Array<{
       path: string
       proposal_id: string
-      revision: number
-      title: string
       state: RevisionState
-      short_code: string
-      rationale: string
-      evidence_version: string
-      op: FileChangeOp
       created_at: string
-      decision: string | null
-      decided_at: string | null
-      source_json: string | null
-      apply_status: string | null
     }>
-    const map = new Map<string, ArchiveRevisionHistoryItem[]>()
+    const byPath = new Map<string, ArchiveRevisionSummary>()
     for (const r of rows) {
-      let list = map.get(r.path)
-      if (!list) {
-        list = []
-        map.set(r.path, list)
+      const pendingId = r.state === 'pending_review' || r.state === 'draft' ? r.proposal_id : null
+      const summary = byPath.get(r.path)
+      if (summary) {
+        summary.count += 1
+        summary.pendingProposalId ??= pendingId
+        summary.proposalIds.add(r.proposal_id)
+      } else {
+        byPath.set(r.path, {
+          count: 1,
+          pendingProposalId: pendingId,
+          updatedAt: r.created_at,
+          proposalIds: new Set([r.proposal_id]),
+        })
       }
-      list.push({
-        proposalId: r.proposal_id,
-        revision: r.revision,
-        title: r.title,
-        state: r.state,
-        shortCode: r.short_code,
-        rationale: r.rationale,
-        evidenceVersion: r.evidence_version,
-        op: r.op,
-        decision: r.decision,
-        decidedAt: r.decided_at,
-        decisionSource: r.source_json ? (JSON.parse(r.source_json) as Record<string, unknown>) : null,
-        applyStatus: r.apply_status,
-        createdAt: r.created_at,
-      })
     }
-    return map
+    return byPath
   }
 
   private getFileRevisionHistory(
@@ -558,7 +618,24 @@ export class ArchiveService {
     }))
   }
 
-  listArchives(binding: { readonly projectRoot: string; readonly worktreeRoot: string }): ArchiveOverviewResult {
+  listArchives(binding: ArchiveBinding): ArchiveOverviewResult {
+    return this.readArchiveOverview(binding).overview
+  }
+
+  listArchivesWithDocument(
+    binding: ArchiveBinding,
+    preferredPath?: string,
+  ): ArchiveOverviewResult & { readonly activeDocument: ArchiveDocumentDetail | null } {
+    const { overview, snapshot } = this.readArchiveOverview(binding)
+    const path = preferredPath ?? overview.documents[0]?.path
+    const normalized = path ? normalizeWorktreeRelativePath(path) : null
+    return {
+      ...overview,
+      activeDocument: normalized?.ok ? this.readDocumentDetail(binding, normalized.relPath, overview, snapshot) : null,
+    }
+  }
+
+  private readArchiveOverview(binding: ArchiveBinding) {
     const { projectId, worktreeId } = resolveBindingIds(binding)
     const cfgRes = loadProjectConfig(binding.projectRoot)
     const configured = cfgRes.ok && cfgRes.configured
@@ -573,38 +650,35 @@ export class ArchiveService {
 
     const specSet = new Set(projectConfig.specFiles.map((s) => s.toLowerCase()))
     const protectedSet = new Set(projectConfig.approval.requiredFor.map((s) => s.toLowerCase()))
-    const metaMap = this.getStoredDocMetaMap(projectId)
+    const metadata = this.indexStoredDocuments(projectId)
     const precedents = this.listAllPrecedentsForProject(projectId)
     const cases = this.listCasesWithTimeline(binding.projectRoot)
-    const historyByPath = this.getAllFileRevisionHistories(projectId, worktreeId)
-    const snapshotCache = new Map<string, ReturnType<typeof captureWorktreeSnapshot>>()
+    const historyByPath = this.summarizeFileRevisions(projectId, worktreeId)
+    const realWorktree = tryResolveWorktree(binding.worktreeRoot)
+    const snapshots = new Map<string, SnapshotResult>()
+    const snapshot = (path: string): SnapshotResult => {
+      // Preserve path spelling. Two paths that fold to the same key may be distinct files.
+      const key = path.normalize('NFC')
+      const existing = snapshots.get(key)
+      if (existing) return existing
+      const result = captureWorktreeSnapshot(binding.worktreeRoot, key, realWorktree)
+      snapshots.set(key, result)
+      return result
+    }
 
-    const paths = this.collectCandidatePaths(binding, projectId, worktreeId, projectConfig, configured, snapshotCache)
+    const storedPaths = [...metadata.values()].flatMap((group) => group.map(({ path }) => path))
+    const paths = this.collectCandidatePaths(
+      binding.worktreeRoot, projectConfig, configured, historyByPath.keys(), storedPaths, snapshot,
+    )
+    const getLinks = indexArchiveLinks(paths.map((path) => [path, historyByPath.get(path)?.proposalIds ?? []]), { cases, precedents })
     const documents: ArchiveDocumentSummary[] = paths.map((relPath) => {
       const lowerRel = relPath.toLowerCase()
-      const snap = snapshotCache.get(lowerRel) ?? captureWorktreeSnapshot(binding.worktreeRoot, relPath)
+      const snap = snapshot(relPath)
       const exists = snap.status === 'ok' && snap.exists
       const content = exists ? snap.text : null
-      const meta = metaMap.get(lowerRel)
-      const history = historyByPath.get(relPath) ?? []
-      const pending = history.find((h) => h.state === 'pending_review' || h.state === 'draft')
-      const proposalIds = new Set(history.map((h) => h.proposalId))
-
-      const linkedCases = cases.filter((c) => {
-        const anchorFile = typeof c.anchors.file === 'string' ? c.anchors.file.replaceAll('\\', '/').toLowerCase() : ''
-        const anchorPath = typeof c.anchors.path === 'string' ? c.anchors.path.replaceAll('\\', '/').toLowerCase() : ''
-        return (
-          anchorFile === lowerRel ||
-          anchorPath === lowerRel ||
-          (c.graduatedProposalId !== null && proposalIds.has(c.graduatedProposalId))
-        )
-      })
-      const linkedCaseIds = new Set(linkedCases.map((c) => c.caseId))
-      const linkedPrecedents = precedents.filter(
-        (p) =>
-          p.targetObject.toLowerCase() === lowerRel ||
-          p.caseIds.some((cid) => linkedCaseIds.has(cid)),
-      )
+      const meta = findStoredDocument(metadata, binding.worktreeRoot, relPath)
+      const history = historyByPath.get(relPath)
+      const { linkedCases, linkedPrecedents } = getLinks(lowerRel)
 
       return {
         path: relPath,
@@ -614,83 +688,74 @@ export class ArchiveService {
         exists,
         protected: protectedSet.has(lowerRel),
         inSpecFiles: specSet.has(lowerRel),
-        trackedByProposals: history.length > 0,
+        trackedByProposals: history !== undefined,
         sha256: exists ? snap.sha256 : null,
-        lineCount: content !== null ? content.split(/\r?\n/).length : 0,
+        lineCount: lineCount(content),
         byteSize: exists ? snap.bytes.byteLength : 0,
-        pendingProposalId: pending?.proposalId ?? null,
-        revisionCount: history.length,
+        pendingProposalId: history?.pendingProposalId ?? null,
+        revisionCount: history?.count ?? 0,
         linkedCaseCount: linkedCases.length,
         linkedPrecedentCount: linkedPrecedents.length,
-        updatedAt: history[0]?.createdAt ?? meta?.updatedAt ?? null,
+        updatedAt: history?.updatedAt ?? meta?.updatedAt ?? null,
       }
     })
 
     return {
-      configured,
-      configPath,
-      projectConfig,
-      documents,
-      precedents,
-      cases,
+      overview: { configured, configPath, projectConfig, documents, precedents, cases },
+      snapshot,
     }
   }
 
   getDocumentDetail(
-    binding: { readonly projectRoot: string; readonly worktreeRoot: string },
+    binding: ArchiveBinding,
     rawPath: string,
     preloadedOverview?: ArchiveOverviewResult,
   ): ArchiveDocumentDetail | null {
-    const norm = normalizeWorktreeRelativePath(rawPath)
-    if (!norm.ok) return null
-    const relPath = norm.relPath
+    const normalized = normalizeWorktreeRelativePath(rawPath)
+    if (!normalized.ok) return null
+    if (preloadedOverview) return this.readDocumentDetail(binding, normalized.relPath, preloadedOverview)
+    const { overview, snapshot } = this.readArchiveOverview(binding)
+    return this.readDocumentDetail(binding, normalized.relPath, overview, snapshot)
+  }
 
-    const overview = preloadedOverview ?? this.listArchives(binding)
+  private readDocumentDetail(
+    binding: ArchiveBinding,
+    relPath: string,
+    overview: ArchiveOverviewResult,
+    snapshot = (path: string) => captureWorktreeSnapshot(binding.worktreeRoot, path),
+  ): ArchiveDocumentDetail | null {
     const { projectId, worktreeId } = resolveBindingIds(binding)
-    const snap = captureWorktreeSnapshot(binding.worktreeRoot, relPath)
+    const snap = snapshot(relPath)
     if (snap.status === 'unsupported') return null
 
     const exists = snap.exists
     const content = exists ? snap.text : null
     const history = this.getFileRevisionHistory(projectId, worktreeId, relPath)
-    const existingSummary = overview.documents.find((d) => d.path.toLowerCase() === relPath.toLowerCase())
-    const proposalIds = new Set(history.map((h) => h.proposalId))
+    const existingSummary = overview.documents.find((d) => d.path === relPath)
     const lowerRel = relPath.toLowerCase()
-
-    const linkedCases = overview.cases.filter((c) => {
-      const anchorFile = typeof c.anchors.file === 'string' ? c.anchors.file.replaceAll('\\', '/').toLowerCase() : ''
-      const anchorPath = typeof c.anchors.path === 'string' ? c.anchors.path.replaceAll('\\', '/').toLowerCase() : ''
-      return (
-        anchorFile === lowerRel ||
-        anchorPath === lowerRel ||
-        (c.graduatedProposalId !== null && proposalIds.has(c.graduatedProposalId))
-      )
-    })
-    const linkedCaseIds = new Set(linkedCases.map((c) => c.caseId))
-    const linkedPrecedents = overview.precedents.filter(
-      (p) =>
-        p.targetObject.toLowerCase() === lowerRel ||
-        p.caseIds.some((cid) => linkedCaseIds.has(cid)),
-    )
 
     if (!exists && history.length === 0 && !existingSummary) {
       return null
     }
 
-    const meta = this.getStoredDocMetaMap(projectId).get(lowerRel)
+    const { linkedCases, linkedPrecedents } = indexArchiveLinks(
+      [[relPath, new Set(history.map((h) => h.proposalId))]], overview,
+    )(lowerRel)
+    const meta = existingSummary ? undefined : findStoredDocument(this.indexStoredDocuments(projectId), binding.worktreeRoot, relPath)
+    const pending = history.find((h) => h.state === 'pending_review' || h.state === 'draft')
     return {
       path: relPath,
       category: existingSummary?.category ?? meta?.category ?? classifyArchivePath(relPath),
       title: existingSummary?.title ?? meta?.title ?? defaultTitleFromContentOrPath(relPath, content),
       description: existingSummary?.description ?? meta?.description ?? '',
       exists,
-      protected: existingSummary?.protected ?? false,
-      inSpecFiles: existingSummary?.inSpecFiles ?? false,
+      protected: existingSummary?.protected ?? overview.projectConfig.approval.requiredFor.some((path) => path.toLowerCase() === lowerRel),
+      inSpecFiles: existingSummary?.inSpecFiles ?? overview.projectConfig.specFiles.some((path) => path.toLowerCase() === lowerRel),
       trackedByProposals: history.length > 0,
       sha256: exists ? snap.sha256 : null,
-      lineCount: content !== null ? content.split(/\r?\n/).length : 0,
+      lineCount: lineCount(content),
       byteSize: exists ? snap.bytes.byteLength : 0,
-      pendingProposalId: existingSummary?.pendingProposalId ?? null,
+      pendingProposalId: pending?.proposalId ?? null,
       revisionCount: history.length,
       linkedCaseCount: linkedCases.length,
       linkedPrecedentCount: linkedPrecedents.length,

@@ -25,6 +25,8 @@ export interface ReviewViewProps {
   readonly openView?: (view: string, focus?: string) => void
 }
 
+const noAnnotations: readonly ReviewAnnotationDto[] = []
+
 function hunkKey(path: string, hunkIndex: number): string {
   return `${path}::${hunkIndex}`
 }
@@ -395,7 +397,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   }, [])
   const inline = useReviewAnnotations({
     review: activeReview,
-    annotations: data?.annotations ?? [],
+    annotations: data?.annotations ?? noAnnotations,
     sessionId: projectSessionId,
     projectRoot: data?.projectRoot ?? activeProjectRoot,
     onChange: updateAnnotation,
@@ -1018,10 +1020,12 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                       ),
                     ),
                   ),
-                  !isCollapsed &&
+                  h(
+                    'div',
+                    { className: 'cr-collapse-body', 'aria-hidden': isCollapsed, inert: isCollapsed },
                     h(
                       'div',
-                      { className: 'cr-view-enter' },
+                      { className: 'cr-collapse-inner' },
                       isRendered && h(MarkdownRevisionPreview, { file, layout: diffLayout, marks }),
                       file.hunks.length === 0
                         ? h(
@@ -1077,6 +1081,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                           }),
                       renderLegacyAnnotations(file.path),
                     ),
+                  ),
                 )
               }),
             ),

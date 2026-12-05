@@ -28,7 +28,7 @@ function renderInline(tokens: readonly Token[]): unknown[] {
     const token = raw as MarkedToken
     switch (token.type) {
       case 'codespan':
-        return h('code', { key: idx }, decodeEntities(token.text))
+        return h('code', { key: idx }, token.text)
       case 'strong':
         return h('strong', { key: idx }, renderInline(token.tokens))
       case 'em':
@@ -146,51 +146,65 @@ function renderBlockToken(token: MarkedToken, key: number, lineAnchor?: number, 
   }
 }
 
+interface MarkdownDocument {
+  readonly blocks: readonly { readonly token: MarkedToken; readonly startLine?: number }[]
+  readonly headings: readonly { readonly heading: string; readonly level: number; readonly line: number }[]
+}
+
+export function parseSafeMarkdown(source: string, anchorHeadings: boolean): MarkdownDocument | null {
+  try {
+    const normalized = source.replace(/\r\n?/g, '\n')
+    const tokens = lexer(normalized, { gfm: true })
+    const blocks: Array<MarkdownDocument['blocks'][number]> = []
+    const headings: Array<MarkdownDocument['headings'][number]> = []
+    let offset = 0
+    let lineNumber = 1
+    for (const raw of tokens) {
+      const token = raw as MarkedToken
+      let startLine: number | undefined
+      if (anchorHeadings) {
+        const start = normalized.indexOf(token.raw, offset)
+        if (start !== -1) {
+          startLine = lineNumber + (normalized.slice(offset, start).match(/\n/g)?.length ?? 0)
+          offset = start + token.raw.length
+          lineNumber = startLine + (token.raw.match(/\n/g)?.length ?? 0)
+          if (token.type === 'heading' && token.text.trim()) {
+            headings.push({ heading: token.text, level: token.depth, line: startLine })
+          }
+        }
+      }
+      if (token.type !== 'def' && token.type !== 'space') blocks.push({ token, startLine })
+    }
+    return { blocks, headings }
+  } catch {
+    return null
+  }
+}
+
 export function SafeMarkdownView({
   source,
   className,
   anchorHeadings = false,
   highlightLine = null,
+  parsed,
 }: {
   readonly source: string
   readonly className?: string
   readonly anchorHeadings?: boolean
   readonly highlightLine?: number | null
+  readonly parsed?: MarkdownDocument
 }) {
-  const blocks = React.useMemo(() => {
-    try {
-      const normalized = source.replace(/\r\n?/g, '\n')
-      const tokens = lexer(normalized, { gfm: true })
-      const result: Array<{ readonly token: MarkedToken; readonly startLine: number }> = []
-      let offset = 0
-      let lineNumber = 1
-      for (const raw of tokens) {
-        const token = raw as MarkedToken
-        const start = normalized.indexOf(token.raw, offset)
-        const startLine =
-          lineNumber + (start < 0 ? 0 : (normalized.slice(offset, start).match(/\n/g)?.length ?? 0))
-        if (start !== -1) {
-          offset = start + token.raw.length
-          lineNumber = startLine + (token.raw.match(/\n/g)?.length ?? 0)
-        }
-        if (token.type === 'def' || token.type === 'space') continue
-        result.push({ token, startLine })
-      }
-      return result
-    } catch {
-      return null
-    }
-  }, [source])
+  const document = React.useMemo(() => parsed ?? parseSafeMarkdown(source, anchorHeadings), [parsed, source, anchorHeadings])
 
-  if (!blocks) {
+  if (!document) {
     return h('pre', { className: `cr-md-fallback${className ? ` ${className}` : ''}` }, source)
   }
 
   return h(
     'div',
     { className: `cr-md-body${className ? ` ${className}` : ''}` },
-    blocks.map(({ token, startLine }, idx) =>
-      renderBlockToken(token, idx, anchorHeadings ? startLine : undefined, highlightLine),
+    document.blocks.map(({ token, startLine }, idx) =>
+      renderBlockToken(token, idx, startLine, highlightLine),
     ),
   )
 }

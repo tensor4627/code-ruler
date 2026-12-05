@@ -608,24 +608,21 @@ export function createUnifiedDiff(
   }
 }
 
-const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+const HUNK_HEADER = String.raw`@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`
+const HUNK_HEADER_RE = new RegExp(`^${HUNK_HEADER}`)
+const HUNK_HEADER_AT_OFFSET_RE = new RegExp(HUNK_HEADER, 'y')
 
 /**
  * Count unified diff hunks in a stored patch without allocating DiffLineMapping arrays.
  */
 export function countUnifiedDiffHunks(diffPatch: string): number {
-  if (!diffPatch) return 0
   let count = 0
-  let pos = 0
-  while (pos < diffPatch.length) {
-    const nl = diffPatch.indexOf('\n', pos)
-    const end = nl === -1 ? diffPatch.length : nl
-    if (diffPatch.startsWith('@@ -', pos) && HUNK_HEADER_RE.test(diffPatch.slice(pos, end))) {
-      count += 1
-    }
-    if (nl === -1) break
-    pos = nl + 1
-  }
+  let lineStart = 0
+  do {
+    HUNK_HEADER_AT_OFFSET_RE.lastIndex = lineStart
+    if (HUNK_HEADER_AT_OFFSET_RE.test(diffPatch)) count += 1
+    lineStart = diffPatch.indexOf('\n@@ -', lineStart) + 1
+  } while (lineStart > 0)
   return count
 }
 

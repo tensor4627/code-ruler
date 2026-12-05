@@ -1,9 +1,11 @@
+import { dirname, join } from 'node:path'
 import { UsageAnalyticsService, type UsageRange } from '../analytics/usage.ts'
 import { CaseService, type CaseStatus } from '../cases/service.ts'
 import { loadProjectConfig } from '../config/project-config.ts'
 import { RoleSettingsService, type SettingsScope } from '../config/role-settings.ts'
 import { ApplyService } from '../proposals/apply.ts'
 import { ProposalService, type DecisionChoice } from '../proposals/service.ts'
+import { resolveSafeWorktreePath } from '../proposals/snapshot.ts'
 import type { SddRole } from '../roles/model-policy.ts'
 import { routeTask, type TaskKind } from '../roles/router.ts'
 import type { StateDatabase } from '../storage/db.ts'
@@ -56,6 +58,7 @@ function formatHelp(): string {
     '/sdd settings set-sub <profile|project> <spec|dev|drift> <inherit | <provider> <model> [effort]>',
     '/sdd settings clear <profile|project> <spec|dev|drift>',
     '/sdd settings clear-sub <profile|project> <spec|dev|drift>',
+    '/sdd review export <proposalId>[@<revision>] [relativeOutPath]',
     '/sdd review <approve|return|reject> <proposalId>@<revision> <digestOr8Hex> [comment...]',
   ].join('\n')
 }
@@ -275,12 +278,38 @@ export function registerSddCommand(
         if (!action || !targetRaw) {
           return {
             kind: 'error',
-            text: '用法: /sdd review <approve|return|reject> <proposalId>@<revision> <8位或完整摘要> [说明]',
+            text: '用法: /sdd review export <proposalId>[@<revision>] [导出路径]，或 /sdd review <approve|return|reject> <proposalId>@<revision> <8位或完整摘要> [说明]',
           }
         }
         const parsedRef = parseProposalRev(targetRaw)
         if (!parsedRef) {
           return { kind: 'error', text: `无效的提案修订标识: ${targetRaw}` }
+        }
+
+        if (action === 'export') {
+          const view = proposals.getReview({ ...binding, ...parsedRef })
+          if (!view) return { kind: 'error', text: `未找到提案 ${targetRaw}` }
+
+          const { exportReviewHtml } = await import('../review/html-renderer.ts')
+          let outFile = join(dirname(db.dbPath), `review-${view.proposalId}-r${view.revision}.html`)
+          if (tokens[3]) {
+            const safeOut = resolveSafeWorktreePath(binding.worktreeRoot, tokens[3])
+            if (!safeOut.ok) {
+              return { kind: 'error', text: `导出路径不安全或超出工作树范围 (${safeOut.reason}): ${safeOut.detail}` }
+            }
+            outFile = safeOut.absPath
+          }
+          exportReviewHtml(view, outFile)
+          return {
+            kind: 'success',
+            text: JSON.stringify({
+              exported: outFile,
+              proposalId: view.proposalId,
+              revision: view.revision,
+              shortCode: view.shortCode,
+              reviewDigest: view.reviewDigest,
+            }),
+          }
         }
 
         if (action === 'approve' || action === 'return' || action === 'reject') {

@@ -4,10 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { createUnifiedDiff } from '../src/proposals/diff.ts'
-
-const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../../..')
 
 function applyHunksInMemory(beforeText: string | null, patchText: string): string | null {
   if (!patchText) return beforeText
@@ -81,24 +78,50 @@ function applyHunksInMemory(beforeText: string | null, patchText: string): strin
   return out.join('')
 }
 
-test('Verification A: generated hunk body matches fixtures/hotfix/change.patch', () => {
-  const before = readFileSync(
-    join(repoRoot, 'handoff/spec-dev-drift-plan-r2/fixtures/export-tool/src/export-flow.mjs'),
-    'utf8',
-  )
-  const after = readFileSync(
-    join(repoRoot, 'handoff/spec-dev-drift-plan-r2/fixtures/hotfix/target/export-flow.mjs'),
-    'utf8',
-  )
-  const expectedPatch = readFileSync(
-    join(repoRoot, 'handoff/spec-dev-drift-plan-r2/fixtures/hotfix/change.patch'),
-    'utf8',
-  )
+test('Verification A: the hotfix patch preserves exact hunk headers, context and line bytes', () => {
+  const before = [
+    'export async function exportRows(rows, options) {',
+    '  const headers = chooseHeaders(rows)',
+    '  const target = resolveTarget(options)',
+    '  const body = encodeCsv(rows, headers)',
+    '  const metadata = describe(headers)',
+    '  await writeFile(target, body)',
+    '  reportExport(target, metadata)',
+    '  return target',
+    '}',
+    '',
+    'function resolveTarget(options) {',
+    "  return options.output ?? 'export.csv'",
+    '}',
+    '',
+  ].join('\n')
+  const after = before
+    .replace('  const body = encodeCsv(rows, headers)', '  const validated = validateRows(rows)\n  const body = encodeCsv(validated, headers)')
+    .replace("'export.csv'", "'report.csv'")
 
-  const diff = createUnifiedDiff('src/export-flow.mjs', before, after)
-  const actualHunkBody = diff.patch.trimEnd().split(/\r?\n/).slice(2).join('\n')
-  const expectedHunkBody = expectedPatch.trimEnd().split(/\r?\n/).slice(2).join('\n')
-  assert.equal(actualHunkBody, expectedHunkBody)
+  const expectedPatch = [
+    '--- a/src/export-flow.mjs',
+    '+++ b/src/export-flow.mjs',
+    '@@ -1,7 +1,8 @@',
+    ' export async function exportRows(rows, options) {',
+    '   const headers = chooseHeaders(rows)',
+    '   const target = resolveTarget(options)',
+    '-  const body = encodeCsv(rows, headers)',
+    '+  const validated = validateRows(rows)',
+    '+  const body = encodeCsv(validated, headers)',
+    '   const metadata = describe(headers)',
+    '   await writeFile(target, body)',
+    '   reportExport(target, metadata)',
+    '@@ -9,5 +10,5 @@',
+    ' }',
+    ' ',
+    ' function resolveTarget(options) {',
+    "-  return options.output ?? 'export.csv'",
+    "+  return options.output ?? 'report.csv'",
+    ' }',
+    '',
+  ].join('\n')
+  assert.equal(createUnifiedDiff('src/export-flow.mjs', before, after).patch, expectedPatch)
 })
 
 test('Verification B: git apply reproduces exact bytes for Unicode, CRLF, no-EOF-newline, long files, add, delete', () => {

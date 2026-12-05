@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
 import { UsageAnalyticsService } from '../src/analytics/usage.ts'
-import { ArchiveService } from '../src/archives/service.ts'
+import { ArchiveService, parseMarkdownOutline } from '../src/archives/service.ts'
 import { CaseService } from '../src/cases/service.ts'
 import type {
   DshHttpIncomingRequest,
@@ -340,6 +341,71 @@ test('a Spec child review request lights only its root session until the proposa
     assert.match(returned.json.revisionPrompt, /当前会话中的用户意见/)
     assert.match(returned.json.revisionPrompt, /先等待用户补充/)
     assert.equal((await pending('root-session')).json.count, 0)
+  } finally {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('archive outlines preserve CRLF line numbers and ignore indented code, open fences, and HTML blocks', () => {
+  const markdown = [
+    '    ~~~',
+    '# 真实标题',
+    '~~~md',
+    '    ~~~',
+    '# 围栏中的代码',
+    '~~~',
+    '<div>',
+    '# HTML 中的字面量',
+    '</div>',
+    '',
+    '   ## § 2 第二节 ##',
+    '\t# 缩进代码',
+    '#\u00a0不是标题',
+  ].join('\r\n')
+  assert.deepEqual(parseMarkdownOutline(markdown), [
+    { heading: '真实标题', level: 1, line: 2, clauseId: null },
+    { heading: '§ 2 第二节', level: 2, line: 11, clauseId: '§2' },
+  ])
+})
+
+test('archive overview and detail share exact file identity across path casing', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdd-archive-casing-'))
+  const db = new StateDatabase(join(root, 'db'))
+  const worktreeRoot = join(root, 'wt')
+  try {
+    mkdirSync(join(worktreeRoot, 'docs'), { recursive: true })
+    mkdirSync(join(worktreeRoot, '.dsh'), { recursive: true })
+    const binding = { projectRoot: worktreeRoot, worktreeRoot }
+    const upper = 'docs/SPEC.md'
+    const lower = 'docs/spec.md'
+    const upperBody = '# Upper document\n'
+    writeFileSync(join(worktreeRoot, upper), upperBody)
+    const sameFile = existsSync(join(worktreeRoot, lower))
+    const lowerBody = sameFile ? upperBody : '# Separate lower document\n\nSecond paragraph.\n'
+    if (!sameFile) writeFileSync(join(worktreeRoot, lower), lowerBody)
+    writeFileSync(join(worktreeRoot, '.dsh', 'spec-dev-drift.json'), JSON.stringify({
+      schemaVersion: 1, specFiles: [upper], approval: { requiredFor: [] }, auditOn: [], verification: [],
+    }))
+
+    const archive = new ArchiveService(db)
+    const lowerDraft = archive.saveDocument(binding, {
+      path: lower, mode: 'propose', content: `${lowerBody}\nMore detail.\n`, title: 'Saved lowercase title', rationale: 'Fixture.',
+    })
+    assert.ok(lowerDraft.ok)
+    const result = archive.listArchivesWithDocument(binding, upper)
+    const upperSummary = result.documents.find((doc) => doc.path === upper)
+    const upperHash = createHash('sha256').update(upperBody).digest('hex')
+    assert.equal(upperSummary?.sha256, upperHash)
+    assert.equal(upperSummary?.title, sameFile ? 'Saved lowercase title' : 'Upper document')
+    assert.equal(result.activeDocument?.sha256, upperHash)
+    assert.equal(result.activeDocument?.content, upperBody)
+    assert.equal(result.activeDocument?.title, upperSummary?.title)
+
+    const lowerDetail = archive.getDocumentDetail(binding, lower)
+    assert.equal(lowerDetail?.title, 'Saved lowercase title')
+    assert.equal(lowerDetail?.content, lowerBody)
+    assert.equal(lowerDetail?.history.length, 1)
   } finally {
     db.close()
     rmSync(root, { recursive: true, force: true })

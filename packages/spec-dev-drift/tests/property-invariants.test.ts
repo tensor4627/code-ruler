@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { SQLInputValue } from 'node:sqlite'
 import test from 'node:test'
 import { countUnifiedDiffHunks, createUnifiedDiff, parseUnifiedDiffHunks } from '../src/proposals/diff.ts'
-import { reconstructSelectedFileText } from '../src/proposals/hunk-review.ts'
-import type { ReviewFileView } from '../src/proposals/service.ts'
+import { HunkReviewService, reconstructSelectedFileText } from '../src/proposals/hunk-review.ts'
+import { ProposalService, type ReviewFileView } from '../src/proposals/service.ts'
+import { StateDatabase } from '../src/storage/db.ts'
 import { parseMarkdownOutline } from '../src/archives/service.ts'
 import {
   anchorReviewText,
   createReviewTextIndex,
   hasUniformSelectionStream,
   reviewLineNumber,
-} from '../src/client/review-text-anchors.ts'
-import type { ReviewFileDto } from '../src/client/api.ts'
+} from '../src/client/review-text-index.ts'
 
 /** Deterministic xorshift32 PRNG for reproducible property-based tests. */
 function makeRng(seed: number) {
@@ -125,16 +129,10 @@ test('property: review text index line numbers are monotonic and anchorReviewTex
     const raw = randomDoc(rng, 20)
     const dto = {
       path: 'specs/anchor.md',
-      op: 'modify',
-      beforeExists: true,
-      afterExists: true,
-      beforeSha: null,
-      afterSha: null,
       beforeText: raw,
       afterText: raw,
-      diffPatch: '',
       hunks: [],
-    } as unknown as ReviewFileDto
+    }
 
     const index = createReviewTextIndex(dto, 'new')
     assert.ok(index.source !== null)
@@ -187,7 +185,7 @@ test('property (regression): split-diff selection stream rejects any mixed-side 
   )
 })
 
-test('property: zero-allocation countUnifiedDiffHunks matches parseUnifiedDiffHunks.length on 200 random diffs', () => {
+test('property: the fast hunk counter matches parsed hunk counts', () => {
   const rng = makeRng(0x9e3779b9)
   for (let trial = 0; trial < 200; trial += 1) {
     const before = randomDoc(rng, 24)
@@ -199,6 +197,75 @@ test('property: zero-allocation countUnifiedDiffHunks matches parseUnifiedDiffHu
       `Trial ${trial}: fast hunk counter diverged from full parser`,
     )
   }
+  // Only LF starts a patch line, even when a content line contains other Unicode line separators.
+  const mixedSeparators = '@@ -1 +1 @@\r\n-old\n+new\u2028@@ -2 +2 @@\n@@ -5 +5 @@'
+  assert.equal(countUnifiedDiffHunks(mixedSeparators), parseUnifiedDiffHunks(mixedSeparators).length)
+})
+
+test('workspace summaries keep file and annotation counts on the revision read before a concurrent edit', (t) => {
+  const worktreeRoot = mkdtempSync(join(tmpdir(), 'sdd-summary-race-'))
+  const binding = { projectRoot: worktreeRoot, worktreeRoot }
+  const dataDir = join(worktreeRoot, 'data')
+  const reader = new StateDatabase(dataDir)
+  const writer = new StateDatabase(dataDir)
+  t.after(() => {
+    reader.close()
+    writer.close()
+    rmSync(worktreeRoot, { recursive: true, force: true })
+  })
+
+  writeFileSync(join(worktreeRoot, 'SPEC.md'), 'Original\n')
+  const proposalService = new ProposalService(writer)
+  const reviewService = new HunkReviewService(reader)
+  const proposalId = 'SP-SUMMARY'
+  const proposal = { ...binding, proposalId, title: 'Concurrent edit', rationale: 'Fixture' }
+  const v1 = proposalService.createProposal({
+    ...proposal,
+    evidenceVersion: '1',
+    changes: [{ path: 'SPEC.md', afterText: 'Version 1\n' }],
+  })
+  assert.ok(v1.ok)
+  reviewService.addAnnotation(binding, { proposalId, revision: 1, filePath: 'SPEC.md', comment: 'On the first revision' })
+
+  const prepare = reader.stmt.bind(reader)
+  let revised = false
+  t.mock.method(reader, 'stmt', (sql: string) => {
+    const statement = prepare(sql)
+    if (!sql.includes('FROM proposals p') || !sql.includes('r.revision = p.current_revision')) return statement
+    return new Proxy(statement, {
+      get(target, prop, receiver) {
+        if (prop !== 'all') return Reflect.get(target, prop, receiver)
+        return (...args: SQLInputValue[]) => {
+          const rows = statement.all(...args)
+          if (!revised) {
+            revised = true
+            const v2 = proposalService.reviseProposal({
+              ...proposal,
+              evidenceVersion: '2',
+              changes: [
+                { path: 'SPEC.md', afterText: 'Version 2\n' },
+                { path: 'extra.md', afterText: 'New second file\n' },
+              ],
+            })
+            assert.ok(v2.ok)
+          }
+          return rows
+        }
+      },
+    })
+  })
+
+  const [snapshot] = reviewService.listWorkspaceProposals(binding)
+  assert.equal(revised, true)
+  assert.equal(snapshot.currentRevision, 1)
+  assert.equal(snapshot.fileCount, 1)
+  assert.equal(snapshot.hunkCount, 1)
+  assert.equal(snapshot.openAnnotationCount, 1)
+  const [next] = reviewService.listWorkspaceProposals(binding)
+  assert.equal(next.currentRevision, 2)
+  assert.equal(next.fileCount, 2)
+  assert.equal(next.hunkCount, 2)
+  assert.equal(next.openAnnotationCount, 0)
 })
 
 test('property (regression): parseMarkdownOutline ignores headings inside nested/mismatched CommonMark code fences', () => {

@@ -1250,6 +1250,20 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
 .cr-file-card.is-collapsed .cr-file-hdr {
   border-bottom-color: transparent;
 }
+.cr-collapse-body {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--cr-dur-base) var(--cr-ease), opacity var(--cr-dur-fast) var(--cr-ease);
+}
+.cr-file-card.is-collapsed .cr-collapse-body {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+.cr-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
 .cr-hunk-box {
   border-top: 1px solid var(--cr-border);
   transition: opacity var(--cr-dur-fast) var(--cr-ease);

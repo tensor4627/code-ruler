@@ -58,7 +58,8 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
         const db = getStorage()
         const binding = resolveBindingFromExec(ctx, exec.agent)
         const reviews = new HunkReviewService(db)
-        const proposals = reviews.listWorkspaceProposals(binding).filter(({ state }) => state === 'draft' || state === 'pending_review')
+        const proposals = new ProposalService(db).listProposals(binding, 'recent')
+          .filter(({ state }) => state === 'draft' || state === 'pending_review')
         const active = proposalId || getReviewFocus(resolveReviewSessionId(db, exec.agent))
         const proposal = active ? proposals.find((item) => item.proposalId === active) : proposals.length === 1 ? proposals[0] : undefined
         if (!proposal) return { markers: [], proposals: proposals.map(({ proposalId, title }) => ({ proposalId, title })) }

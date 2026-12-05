@@ -10,6 +10,7 @@ import {
   type ReviewTextIndex,
   type ReviewTextMark,
 } from './review-text-anchors.ts'
+import { reviewMarksInRange } from './review-text-index.ts'
 import { Fragment, h, React } from './runtime.ts'
 
 type RevisionSide = 'before' | 'after'
@@ -432,14 +433,19 @@ function mergeRevisions(before: RenderedRevision, after: RenderedRevision, chang
       && JSON.stringify(removed.token) === JSON.stringify(added.token)
     ) {
       // Resolved reference links can differ even when the source block itself is unchanged.
-      const delta = added.startOffset - removed.startOffset
-      const oldMarks = paint.before.marks
-        .filter((mark) => mark.startOffset < removed.endOffset && mark.endOffset > removed.startOffset)
-        .map((mark) => ({ ...mark, startOffset: mark.startOffset + delta, endOffset: mark.endOffset + delta }))
-      merged.push(renderBlock(after, added, merged.length, {
-        ...paint.after,
-        marks: [...paint.after.marks, ...oldMarks],
-      }, undefined, true))
+      const oldMarks = reviewMarksInRange(paint.before.marks, removed.startOffset, removed.endOffset)
+      let mergedPaint = paint.after
+      if (oldMarks.length > 0) {
+        const delta = added.startOffset - removed.startOffset
+        const newMarks = reviewMarksInRange(paint.after.marks, added.startOffset, added.endOffset)
+        mergedPaint = {
+          ...paint.after,
+          marks: newMarks.concat(oldMarks.map((mark) => ({
+            ...mark, startOffset: mark.startOffset + delta, endOffset: mark.endOffset + delta,
+          }))),
+        }
+      }
+      merged.push(renderBlock(after, added, merged.length, mergedPaint, undefined, true))
       oldIndex += 1
       newIndex += 1
     } else if (oldOrder <= newOrder) {
@@ -496,19 +502,21 @@ export function MarkdownRevisionPreview({
     const after = readRevision(file.afterExists, createReviewTextIndex(file, 'new'), changes.after)
     return { before, after, changes }
   }, [file])
-  const numbered = new Set<string>()
-  const paint = {
-    before: { marks: before.kind === 'rendered' ? reviewMarksForSide(before.index, marks) : [], numbered },
-    after: { marks: after.kind === 'rendered' ? reviewMarksForSide(after.index, marks) : [], numbered },
-  }
-  if (layout === 'unified') {
-    return h('div', { className: 'cr-markdown-preview cr-markdown-preview-unified' },
-      h('section', { className: 'cr-markdown-preview-side cr-markdown-preview-content', tabIndex: 0, role: 'region', 'aria-label': 'Markdown 修订' },
-        renderUnified(before, after, changes, paint)),
+  return React.useMemo(() => {
+    const numbered = new Set<string>()
+    const paint = {
+      before: { marks: before.kind === 'rendered' ? reviewMarksForSide(before.index, marks) : [], numbered },
+      after: { marks: after.kind === 'rendered' ? reviewMarksForSide(after.index, marks) : [], numbered },
+    }
+    if (layout === 'unified') {
+      return h('div', { className: 'cr-markdown-preview cr-markdown-preview-unified' },
+        h('section', { className: 'cr-markdown-preview-side cr-markdown-preview-content', tabIndex: 0, role: 'region', 'aria-label': 'Markdown 修订' },
+          renderUnified(before, after, changes, paint)),
+      )
+    }
+    return h('div', { className: 'cr-markdown-preview' },
+      renderSplitPane(before, '修订前', 'before', paint.before),
+      renderSplitPane(after, '修订后', 'after', paint.after),
     )
-  }
-  return h('div', { className: 'cr-markdown-preview' },
-    renderSplitPane(before, '修订前', 'before', paint.before),
-    renderSplitPane(after, '修订后', 'after', paint.after),
-  )
+  }, [before, after, changes, layout, marks])
 }

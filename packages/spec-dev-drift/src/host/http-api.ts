@@ -826,15 +826,10 @@ export function registerCodeRulerHttpApi(
           return
         }
 
-        const overview = archives.listArchives(binding)
-        const targetPath = docPath ?? overview.documents[0]?.path
-        const activeDocument = targetPath ? archives.getDocumentDetail(binding, targetPath, overview) : null
-
         sendJson(res, 200, {
           projectRoot: binding.projectRoot,
           knownProjects,
-          ...overview,
-          activeDocument,
+          ...archives.listArchivesWithDocument(binding, docPath),
         })
       },
     })

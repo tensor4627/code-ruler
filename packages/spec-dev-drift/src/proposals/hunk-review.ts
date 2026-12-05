@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { resolveBindingIds } from '../core/digest.ts'
 import type { StateDatabase, RevisionState } from '../storage/db.ts'
 import { ApplyService, type ApplyResult } from './apply.ts'
 import { isWellFormedReviewText, normalizeReviewText, reviewTextLine } from './annotation-range.ts'
@@ -280,6 +281,8 @@ export function nextAnnotationColor(db: StateDatabase, projectId: string, worktr
   return row.color_index
 }
 
+const preparedHunkCounters = new WeakSet<StateDatabase>()
+
 export class HunkReviewService {
   private readonly storage: StateDatabase
   private readonly proposals: ProposalService
@@ -293,10 +296,24 @@ export class HunkReviewService {
 
   listWorkspaceProposals(binding: ProjectBinding): WorkspaceProposalSummary[] {
     const { projectId, worktreeId } = this.proposals.ensureProject(binding)
+    if (!preparedHunkCounters.has(this.storage)) {
+      this.storage.db.function('sdd_file_hunk_count', { deterministic: true }, (patch) =>
+        Math.max(1, countUnifiedDiffHunks(String(patch))),
+      )
+      preparedHunkCounters.add(this.storage)
+    }
+    // Count within the same statement as the revision lookup, and sort only the small summary rows.
     const rows = this.storage
       .stmt(
         `SELECT p.proposal_id, p.title, p.current_revision, p.created_at, p.updated_at,
-                r.revision_id, r.state, r.review_digest, r.short_code
+                r.state, r.review_digest, r.short_code,
+                (SELECT COUNT(*)
+                 FROM review_annotations a
+                 WHERE a.project_id = p.project_id AND a.worktree_id = p.worktree_id
+                   AND a.proposal_id = p.proposal_id AND a.revision = r.revision
+                   AND a.status = 'open') AS open_annotation_count,
+                (SELECT json_array(COUNT(*), COALESCE(SUM(sdd_file_hunk_count(diff_patch)), 0))
+                 FROM revision_files WHERE revision_id = r.revision_id) AS file_stats
          FROM proposals p
          JOIN revisions r
            ON r.project_id = p.project_id
@@ -304,7 +321,7 @@ export class HunkReviewService {
           AND r.proposal_id = p.proposal_id
           AND r.revision = p.current_revision
          WHERE p.project_id = ? AND p.worktree_id = ?
-         ORDER BY p.updated_at DESC, p.created_at DESC`,
+         ORDER BY p.updated_at DESC, p.created_at DESC, p.rowid DESC`,
       )
       .all(projectId, worktreeId) as Array<{
       proposal_id: string
@@ -312,49 +329,14 @@ export class HunkReviewService {
       current_revision: number
       created_at: string
       updated_at: string
-      revision_id: string
       state: RevisionState
       review_digest: string
       short_code: string
+      open_annotation_count: number
+      file_stats: string
     }>
-
-    const countRows = this.storage
-      .stmt(
-        `SELECT proposal_id, revision, COUNT(*) AS cnt
-         FROM review_annotations
-         WHERE project_id = ? AND worktree_id = ? AND status = 'open'
-         GROUP BY proposal_id, revision`,
-      )
-      .all(projectId, worktreeId) as Array<{ proposal_id: string; revision: number; cnt: number }>
-    const openCountByRev = new Map<string, number>()
-    for (const cr of countRows) {
-      openCountByRev.set(`${cr.proposal_id}@${cr.revision}`, Number(cr.cnt))
-    }
-
-    // Batch-fetch only diff_patch for current revisions (no before_blob/after_blob I/O or full diff parse).
-    const fileRows = this.storage
-      .stmt(
-        `SELECT rf.revision_id, rf.diff_patch
-         FROM revision_files rf
-         JOIN revisions r ON r.revision_id = rf.revision_id
-         JOIN proposals p
-           ON p.project_id = r.project_id
-          AND p.worktree_id = r.worktree_id
-          AND p.proposal_id = r.proposal_id
-          AND p.current_revision = r.revision
-         WHERE p.project_id = ? AND p.worktree_id = ?`,
-      )
-      .all(projectId, worktreeId) as Array<{ revision_id: string; diff_patch: string }>
-    const statsByRevId = new Map<string, { fileCount: number; hunkCount: number }>()
-    for (const fr of fileRows) {
-      const cur = statsByRevId.get(fr.revision_id) ?? { fileCount: 0, hunkCount: 0 }
-      cur.fileCount += 1
-      cur.hunkCount += Math.max(1, countUnifiedDiffHunks(fr.diff_patch))
-      statsByRevId.set(fr.revision_id, cur)
-    }
-
     return rows.map((row) => {
-      const stats = statsByRevId.get(row.revision_id)
+      const [fileCount, hunkCount] = JSON.parse(row.file_stats) as [number, number]
       return {
         proposalId: row.proposal_id,
         title: row.title,
@@ -362,9 +344,9 @@ export class HunkReviewService {
         state: row.state,
         reviewDigest: row.review_digest,
         shortCode: row.short_code,
-        fileCount: stats?.fileCount ?? 0,
-        hunkCount: stats?.hunkCount ?? 0,
-        openAnnotationCount: openCountByRev.get(`${row.proposal_id}@${row.current_revision}`) ?? 0,
+        fileCount,
+        hunkCount,
+        openAnnotationCount: row.open_annotation_count,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       }
@@ -372,7 +354,7 @@ export class HunkReviewService {
   }
 
   listAnnotations(binding: ProjectBinding, proposalId: string, revision: number): ReviewAnnotation[] {
-    const { projectId, worktreeId } = this.proposals.ensureProject(binding)
+    const { projectId, worktreeId } = resolveBindingIds(binding)
     const rows = this.storage
       .stmt(
         `${SELECT_ANNOTATION}
@@ -384,7 +366,7 @@ export class HunkReviewService {
   }
 
   getAnnotation(binding: ProjectBinding, annotationId: string): ReviewAnnotation | null {
-    const { projectId, worktreeId } = this.proposals.ensureProject(binding)
+    const { projectId, worktreeId } = resolveBindingIds(binding)
     const row = this.storage.stmt(
       `${SELECT_ANNOTATION} WHERE a.annotation_id = ? AND a.project_id = ? AND a.worktree_id = ?`,
     ).get(annotationId, projectId, worktreeId) as Record<string, unknown> | undefined
