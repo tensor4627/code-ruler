@@ -1,6 +1,8 @@
 import { UsageAnalyticsService, type UsageRange } from '../analytics/usage.ts'
 import { ArchiveService, type ArchiveCategory } from '../archives/service.ts'
 import { RoleSettingsService, type RoleModelTier, type SettingsScope } from '../config/role-settings.ts'
+import { ReviewAnnotationQueue } from '../proposals/annotation-processing.ts'
+import { getReviewAnnotationEdit } from '../proposals/annotation-revisions.ts'
 import {
   HunkReviewService,
   type AnnotationLineSide,
@@ -16,11 +18,15 @@ import {
   type DshLlmRuntime,
   type DshPluginContext,
 } from './dsh-types.ts'
+import { recordReviewFocus } from './review-focus.ts'
+import { readReviewDiscussionContext, registerReviewQuestionApi } from './review-questions.ts'
+import { streamReviewSpec } from './review-spec-model.ts'
 
 export const CODE_RULER_STATE_PATH = '/code-ruler/state'
 export const CODE_RULER_ANALYTICS_PATH = '/code-ruler/analytics'
 export const CODE_RULER_ANALYTICS_CLEAR_PATH = '/code-ruler/analytics/clear'
 export const CODE_RULER_REVIEWS_PATH = '/code-ruler/reviews'
+export const CODE_RULER_PENDING_REVIEWS_PATH = '/code-ruler/reviews/pending'
 export const CODE_RULER_REVIEWS_ANNOTATE_PATH = '/code-ruler/reviews/annotate'
 export const CODE_RULER_REVIEWS_ACTION_PATH = '/code-ruler/reviews/action'
 export const CODE_RULER_ARCHIVES_PATH = '/code-ruler/archives'
@@ -30,6 +36,16 @@ export const CODE_RULER_ARCHIVES_PRECEDENT_PATH = '/code-ruler/archives/preceden
 const MAX_BODY_BYTES = 64 * 1024
 const MAX_CONTENT_BODY_BYTES = 1024 * 1024
 const VALID_ROLES = new Set<SddRole>(['spec', 'dev', 'drift'])
+const UNBOUND_REVIEW_CHANGE_TOKEN = 'unbound'
+const SPEC_ANNOTATION_SYSTEM = [
+  '你是 CodeRuler 的 Spec 角色，正在对待审阅提案进行限定区域的修订。',
+  '根据 instruction 修改 editableText。reference 只定位稿件；selectedOriginal 存在时是审阅人选中的原文。',
+  'discussionContext 只补充理解 instruction 所需的上下文。只执行当前修改要求。',
+  '保持所选区域内与修改要求无关的文字和 Markdown 结构。替换文本只对应 editableText 的当前选区。',
+  '如果 editableText 为空且包含 insertion，则在该位置插入文字。需要独占一行时，依据 insertion 保留必要的换行。',
+  '返回 JSON 对象 {"replacement":"替换后的完整选中文字"}。需要删除时使用空字符串。',
+  '不要输出围栏、解释、全文、补丁或额外字段。',
+].join('\n')
 
 export interface CatalogModelEntry {
   readonly id: string
@@ -223,7 +239,7 @@ export function registerCodeRulerHttpApi(
       const snapshot = settings.getControlPlaneSnapshot(projectRoot)
       const providers = await loadCatalogGroups(resolveHostService(ctx, 'llm'))
       return {
-        version: '0.2.2',
+        version: '0.2.11',
         preferences: snapshot.preferences,
         roles: snapshot.roles,
         catalog: { providers },
@@ -404,6 +420,47 @@ export function registerCodeRulerHttpApi(
       return null
     }
 
+    const annotationQueue = new ReviewAnnotationQueue(getStorage, async (binding, sessionId, prompt, signal, model) => {
+      let output = ''
+      for await (const piece of streamReviewSpec(ctx, getStorage(), binding, sessionId, {
+        system: SPEC_ANNOTATION_SYSTEM,
+        messages: [{ role: 'user', text: prompt }],
+        signal,
+        route: model,
+        maxTokens: 12_000,
+      })) {
+        output += piece
+        if (output.length > 96_000) throw new Error('Spec 输出超出当前选区的处理上限，请缩小选区后重试。')
+      }
+      return output
+    })
+    const disposeReviewQuestion = registerReviewQuestionApi({
+      webServer,
+      ctx,
+      getStorage,
+      resolveBindingForRequest,
+      rejectIfUnauthorized,
+      readJsonBody,
+      sendJson,
+      sendMethodNotAllowed,
+      onEditRequested: ({ binding, sessionId, annotationId, instruction, model }) => {
+        const db = getStorage()
+        const note = new HunkReviewService(db).getAnnotation(binding, annotationId)
+        if (!note || note.status !== 'open') throw new Error('这条批注已处理或正在修改。')
+        const review = new ProposalService(db).getReview({ ...binding, proposalId: note.proposalId })
+        if (!review || review.revision !== note.revision) throw new Error('提案已有新修订，请从最新选区发起修改。')
+        const result = annotationQueue.enqueue(binding, {
+          sessionId,
+          annotationId,
+          proposalId: review.proposalId,
+          revision: review.revision,
+          digest: review.reviewDigest,
+          discussion: { instruction, model, messages: readReviewDiscussionContext(db, annotationId) },
+        })
+        if (!result.ok) throw new Error(result.message)
+      },
+    })
+
     const d3 = webServer.register({
       kind: 'exact',
       path: CODE_RULER_ANALYTICS_CLEAR_PATH,
@@ -415,6 +472,22 @@ export function registerCodeRulerHttpApi(
         }
         const result = new UsageAnalyticsService(getStorage()).clearUsage()
         sendJson(res, 200, { ok: true, ...result })
+      },
+    })
+
+    const disposePendingReviews = webServer.register({
+      kind: 'exact',
+      path: CODE_RULER_PENDING_REVIEWS_PATH,
+      handler: (req, res) => {
+        if (rejectIfUnauthorized(req, res)) return
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET')
+          return
+        }
+        const url = new URL(req.url || '/', 'http://127.0.0.1')
+        const sessionId = url.searchParams.get('sessionId')?.trim()
+        const count = sessionId ? new ProposalService(getStorage()).countPendingReviewsForSession(sessionId) : 0
+        sendJson(res, 200, { count })
       },
     })
 
@@ -433,24 +506,36 @@ export function registerCodeRulerHttpApi(
         const proposalIdParam = url.searchParams.get('proposalId')?.trim() || undefined
         const revisionRaw = url.searchParams.get('revision')
         const revisionParam = revisionRaw ? Number.parseInt(revisionRaw, 10) : undefined
+        const revision = revisionParam !== undefined && Number.isInteger(revisionParam) ? revisionParam : undefined
+        const since = url.searchParams.get('since')
 
         const db = getStorage()
-        const archives = new ArchiveService(db)
-        const knownProjects = archives.listKnownProjects()
+        annotationQueue.recoverInterrupted()
         const binding = resolveBindingForRequest({ sessionId, projectRoot })
+        const proposalSvc = new ProposalService(db)
+        const changeToken = binding
+          ? proposalSvc.getReviewChangeToken({ ...binding, proposalId: proposalIdParam, revision })
+          : UNBOUND_REVIEW_CHANGE_TOKEN
+        if (since === changeToken) {
+          sendJson(res, 200, { changeToken, unchanged: true })
+          return
+        }
+
+        const knownProjects = new ArchiveService(db).listKnownProjects()
         if (!binding) {
           sendJson(res, 200, {
+            changeToken,
             projectRoot: null,
             knownProjects,
             proposals: [],
             activeReview: null,
             annotations: [],
+            lastAnnotationEdit: null,
           })
           return
         }
 
         const reviewSvc = new HunkReviewService(db)
-        const proposalSvc = new ProposalService(db)
         const proposals = reviewSvc.listWorkspaceProposals(binding)
         const chosenId =
           proposalIdParam ??
@@ -462,20 +547,23 @@ export function registerCodeRulerHttpApi(
           ? proposalSvc.getReview({
               ...binding,
               proposalId: chosenId,
-              ...(revisionParam !== undefined && Number.isInteger(revisionParam) ? { revision: revisionParam } : {}),
+              revision,
             })
           : null
+        if (!since && sessionId && activeReview) recordReviewFocus(sessionId, activeReview.proposalId)
 
         const annotations = activeReview
           ? reviewSvc.listAnnotations(binding, activeReview.proposalId, activeReview.revision)
           : []
 
         sendJson(res, 200, {
+          changeToken,
           projectRoot: binding.projectRoot,
           knownProjects,
           proposals,
           activeReview,
           annotations,
+          lastAnnotationEdit: activeReview ? getReviewAnnotationEdit(db, activeReview.revisionId) : null,
         })
       },
     })
@@ -496,74 +584,108 @@ export function registerCodeRulerHttpApi(
         }
         const body = bodyRes.data
         const db = getStorage()
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
         const binding = resolveBindingForRequest({
-          sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+          sessionId,
           projectRoot: typeof body.projectRoot === 'string' ? body.projectRoot : null,
         })
+        if (!binding) {
+          sendJson(res, 400, { code: 'missing_workspace', message: 'Cannot resolve workspace for session/project.' })
+          return
+        }
+        annotationQueue.recoverInterrupted()
         const action = typeof body.action === 'string' ? body.action.trim() : 'add'
+        const annotationId = typeof body.annotationId === 'string' ? body.annotationId.trim() : ''
+        const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : ''
+        const revision = Number(body.revision)
+        const kind = body.kind === 'mark' || body.kind === 'note' || body.kind === 'question' ? body.kind : undefined
+        const comment = typeof body.comment === 'string' ? body.comment.trim() : ''
+        if (comment.length > 16_000) {
+          sendJson(res, 400, { code: 'annotation_too_long', message: '批注内容超过 16,000 字符。' })
+          return
+        }
         const reviewSvc = new HunkReviewService(db)
 
-        if (action === 'delete') {
-          const annotationId = typeof body.annotationId === 'string' ? body.annotationId.trim() : ''
-          if (!annotationId) {
-            sendJson(res, 400, { code: 'bad-request', message: 'annotationId is required.' })
+        if (action === 'process' || action === 'process_all') {
+          const digest = typeof body.digest === 'string' ? body.digest.trim() : ''
+          if (!sessionId || !proposalId || !digest || !Number.isInteger(revision) || revision <= 0 ||
+              (action === 'process' && !annotationId)) {
+            sendJson(res, 400, {
+              code: 'invalid_annotation_request',
+              message: '处理批注需要当前项目会话和最新的提案修订。',
+            })
             return
           }
-          const deleted = reviewSvc.deleteAnnotation(annotationId)
-          if (!deleted) {
-            sendJson(res, 404, { code: 'not_found', message: `Annotation ${annotationId} not found.` })
-            return
-          }
-          sendJson(res, 200, { ok: true, deleted: true, annotationId })
+          const result = annotationQueue.enqueue(binding, {
+            proposalId,
+            revision,
+            digest,
+            sessionId,
+            ...(action === 'process' ? { annotationId } : {}),
+          })
+          sendJson(res, result.ok ? 200 : result.status, result)
           return
         }
 
-        if (action === 'update') {
-          const annotationId = typeof body.annotationId === 'string' ? body.annotationId.trim() : ''
-          const comment = typeof body.comment === 'string' ? body.comment : ''
-          if (!annotationId || !comment.trim()) {
-            sendJson(res, 400, { code: 'bad-request', message: 'annotationId and non-empty comment are required.' })
+        if (action === 'delete' || action === 'update') {
+          const current = annotationId ? reviewSvc.getAnnotation(binding, annotationId) : null
+          if (!current) {
+            sendJson(res, 404, { code: 'not_found', message: 'Annotation not found in this workspace.' })
             return
           }
-          const updated = reviewSvc.updateAnnotation(annotationId, comment)
+          if (current.status === 'queued' || current.status === 'processing') {
+            sendJson(res, 409, { code: 'annotation_processing', message: '该批注正在处理，请稍后重试。' })
+            return
+          }
+          if (action === 'delete') {
+            reviewSvc.deleteAnnotation(annotationId)
+            sendJson(res, 200, { ok: true, deleted: true, annotationId })
+            return
+          }
+          const updated = reviewSvc.updateAnnotation(annotationId, comment, kind)
           if (!updated) {
-            sendJson(res, 404, { code: 'not_found', message: `Annotation ${annotationId} not found.` })
+            sendJson(res, 409, { code: 'annotation_read_only', message: '当前批注不可编辑。' })
             return
           }
           sendJson(res, 200, { ok: true, annotation: updated })
           return
         }
 
-        if (!binding) {
-          sendJson(res, 400, { code: 'missing_workspace', message: 'Cannot resolve workspace for session/project.' })
-          return
-        }
-        const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : ''
-        const revision = Number(body.revision)
         const filePath = typeof body.filePath === 'string' ? body.filePath : ''
-        const comment = typeof body.comment === 'string' ? body.comment.trim() : ''
-        if (!proposalId || !Number.isInteger(revision) || revision <= 0 || !comment) {
+        if (action !== 'add' || !proposalId || !Number.isInteger(revision) || revision <= 0 || (!kind && !comment)) {
           sendJson(res, 400, {
             code: 'bad-request',
-            message: 'proposalId, positive integer revision, and non-empty comment are required.',
+            message: 'A valid annotation action, proposalId, revision and kind or comment are required.',
           })
           return
         }
 
-        const annotation = reviewSvc.addAnnotation(binding, {
-          proposalId,
-          revision,
-          filePath,
-          hunkIndex: typeof body.hunkIndex === 'number' && Number.isInteger(body.hunkIndex) ? body.hunkIndex : null,
-          lineSide:
-            body.lineSide === 'old' || body.lineSide === 'new' || body.lineSide === 'context'
-              ? (body.lineSide as AnnotationLineSide)
-              : null,
-          lineNumber: typeof body.lineNumber === 'number' && Number.isInteger(body.lineNumber) ? body.lineNumber : null,
-          quote: typeof body.quote === 'string' ? body.quote : null,
-          comment,
-        })
-        sendJson(res, 200, { ok: true, annotation })
+        try {
+          const annotation = reviewSvc.addAnnotation(binding, {
+            proposalId,
+            revision,
+            filePath,
+            hunkIndex: typeof body.hunkIndex === 'number' && Number.isInteger(body.hunkIndex) ? body.hunkIndex : null,
+            lineSide:
+              body.lineSide === 'old' || body.lineSide === 'new' || body.lineSide === 'context'
+                ? (body.lineSide as AnnotationLineSide)
+                : null,
+            lineNumber: typeof body.lineNumber === 'number' && Number.isInteger(body.lineNumber) ? body.lineNumber : null,
+            startOffset: typeof body.startOffset === 'number' ? body.startOffset : null,
+            endOffset: typeof body.endOffset === 'number' ? body.endOffset : null,
+            focusStartOffset: typeof body.focusStartOffset === 'number' ? body.focusStartOffset : null,
+            focusEndOffset: typeof body.focusEndOffset === 'number' ? body.focusEndOffset : null,
+            quote: typeof body.quote === 'string' ? body.quote : null,
+            kind,
+            comment,
+          })
+          sendJson(res, 200, { ok: true, annotation })
+        } catch (error) {
+          sendJson(res, 400, {
+            code: 'invalid_annotation_range',
+            message: error instanceof Error ? error.message : 'Invalid annotation range.',
+          })
+        }
       },
     })
 
@@ -605,6 +727,13 @@ export function registerCodeRulerHttpApi(
         }
 
         const reviewSvc = new HunkReviewService(getStorage())
+        annotationQueue.recoverInterrupted()
+        if (reviewSvc.listAnnotations(binding, proposalId, revision).some(
+          (annotation) => annotation.status === 'queued' || annotation.status === 'processing',
+        )) {
+          sendJson(res, 409, { code: 'annotation_processing', message: '请等待当前批注处理完成。' })
+          return
+        }
 
         if (action === 'approve_all') {
           const result = reviewSvc.approveAllAndApply(binding, {
@@ -651,6 +780,7 @@ export function registerCodeRulerHttpApi(
             revision,
             digest,
             generalComment: typeof body.generalComment === 'string' ? body.generalComment : undefined,
+            feedbackInConversation: body.feedbackInConversation === true,
             sessionId,
           })
           sendJson(res, result.ok ? 200 : result.status, result)
@@ -801,9 +931,12 @@ export function registerCodeRulerHttpApi(
       d1()
       d2()
       d3()
+      disposePendingReviews()
       d4()
       d5()
       d6()
+      disposeReviewQuestion()
+      annotationQueue.dispose()
       d7()
       d8()
       d9()

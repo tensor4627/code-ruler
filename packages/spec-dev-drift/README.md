@@ -1,16 +1,17 @@
 # spec-dev-drift (CodeRuler)
 
-DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生前端控制中心、Word 修订式提案审阅、可溯源规范档案库与角色 Token 统计插件（`0.2.2`）。
+DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生前端控制中心、Word 修订式提案审阅、可溯源规范档案库与角色 Token 统计插件（`0.2.11`）。
 
 ## 核心能力
 
-- **底部自动派发开关**：会话输入栏左侧新增 `CodeRuler 自动派发` 开关；启用后主 Agent 根据任务性质通过 `sdd_dispatch` 自动委派给 **Spec / Dev / Drift** 子代理，关闭时零 Prompt 注入开销。
+- **底部自动派发开关**：会话输入栏左侧新增 `CodeRuler 自动派发` 开关；启用后主 Agent 根据任务性质通过 `sdd_dispatch` 自动委派给 **Spec / Dev / Drift** 子代理。该会话产生待审阅提案时，开关变黄并显示「待审阅」。
 - **侧边栏「CodeRuler」控制中心**（位于「自动化任务」下方）：
   - 通过顶部下拉菜单切换角色配置、Token 分析、提案审阅和规范档案。内容区支持独立滚动。
   - **角色与模型配置**：分别配置 `Spec`、`Dev`、`Drift` 的**默认角色模型（一级）**与 **Spec/Dev 下级子代理模型（二级 Helper）**（支持 Codex / Gemini OAuth 等实时 DSH 目录模型及 `reasoningEffort`），以及最大并行 Dev 数、下级派生开关和 `auditOn` 触发条件。
   - **Token 消耗分析**：展示 Lead / Spec / Dev / Drift 角色细分占比（含一级主模型 vs 二级子代理拆分）、模型路由消耗分布、总览、**按项目分析**与**按会话分析**，支持时间范围筛选与清空记录。
 - **项目会话内「审阅」视图（Word 修订模式）**：
   - 在会话顶部与「对话 / 轨迹 / 编队」并列展示 **审阅** 页签，按文件与修订块展示红色删除线/绿色下划线 Diff。
+  - 支持单栏差异与左右对照。Markdown 文件可独立切换源码和渲染预览。审阅时临时收起应用侧栏，审阅和档案页均可折叠会话输入框。
   - 支持单条/多条或全部 **`✓ 接受此条` / `✗ 暂不接受`** 勾选，执行 **全部批准并应用** 或 **分条批准已选**（仅应用选中 hunk，剩余未批准修订自动基于新磁盘基线重组为下一版等待续审）。
   - 支持精确到修订块与具体代码行的 **Word 审阅批注**（增删改），并一键 **退回并要求 Spec 重新修改**（保存批注记录并将结构化修订指令发回当前会话）。
 - **项目会话内「档案」视图（全量可溯源非代码台账）**：
@@ -30,13 +31,13 @@ DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生
 ### 1. 图形界面安装（Desktop 与 Web 通用推荐）
 
 1. 打开 DeepSeek Harness 侧边栏 **插件 → 添加插件**。
-2. 在包来源输入框填入 `<插件包绝对路径>/spec-dev-drift-0.2.2.tgz`。
+2. 在包来源输入框填入 `<插件包绝对路径>/spec-dev-drift-0.2.11.tgz`。
 3. 检查通过后完成安装，点击 **立即启用**。
 
 ### 2. Web CLI 安装
 
 ```sh
-dsh plugin --profile web add <插件包绝对路径>/spec-dev-drift-0.2.2.tgz
+dsh plugin --profile web add <插件包绝对路径>/spec-dev-drift-0.2.11.tgz
 ```
 
 ### 3. Desktop CLI 安装
@@ -44,7 +45,7 @@ dsh plugin --profile web add <插件包绝对路径>/spec-dev-drift-0.2.2.tgz
 > 注意：执行前请先启动过一次桌面端以初始化其 profile，并**完全退出**桌面端应用，再使用桌面端自带的 `dsh` 命令执行安装；完成后重新打开桌面端即可。
 
 ```sh
-dsh plugin --profile desktop add <插件包绝对路径>/spec-dev-drift-0.2.2.tgz
+dsh plugin --profile desktop add <插件包绝对路径>/spec-dev-drift-0.2.11.tgz
 ```
 
 ## 与 Codex / Gemini 订阅登录主模型联用

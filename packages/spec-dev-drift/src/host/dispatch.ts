@@ -3,6 +3,7 @@ import { loadProjectConfig } from '../config/project-config.ts'
 import { RoleSettingsService } from '../config/role-settings.ts'
 import { resolveRoleModel, type ModelRoute, type SddRole } from '../roles/model-policy.ts'
 import type { StateDatabase } from '../storage/db.ts'
+import { getReviewFocus } from './review-focus.ts'
 import {
   resolveHostService,
   type DshAgentLike,
@@ -188,7 +189,10 @@ export function registerAutoDispatch(
           }
           if (depth > 0) return ''
           const projectRoot = resolveProjectRoot(ctx, agent)
-          return renderRootDirective(db, projectRoot)
+          const reviewHelp = getReviewFocus(agent?.session?.id)
+            ? '用户在 CodeRuler 审阅对话框里用数字引用修改处时，用 sdd_review_markers(numbers=[…]) 解析当前提案中的选区，并将最小引用传给 Spec。'
+            : ''
+          return [renderRootDirective(db, projectRoot), reviewHelp].filter(Boolean).join('\n')
         } catch {
           return ''
         }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { StateDatabase, RevisionState } from '../storage/db.ts'
 import { ApplyService, type ApplyResult } from './apply.ts'
+import { isWellFormedReviewText, normalizeReviewText, reviewTextLine } from './annotation-range.ts'
 import {
   ProposalService,
   type DecideResult,
@@ -11,7 +12,8 @@ import {
 } from './service.ts'
 
 export type AnnotationLineSide = 'old' | 'new' | 'context'
-export type AnnotationStatus = 'open' | 'submitted' | 'resolved'
+export type AnnotationStatus = 'open' | 'queued' | 'processing' | 'submitted' | 'resolved'
+export type AnnotationKind = 'mark' | 'note' | 'question'
 
 export interface ReviewAnnotation {
   readonly annotationId: string
@@ -23,11 +25,36 @@ export interface ReviewAnnotation {
   readonly hunkIndex: number | null
   readonly lineSide: AnnotationLineSide | null
   readonly lineNumber: number | null
+  readonly endLineNumber: number | null
+  readonly startOffset: number | null
+  readonly endOffset: number | null
+  readonly focusStartOffset: number | null
+  readonly focusEndOffset: number | null
+  readonly focusQuote: string | null
+  readonly focusLineNumber: number | null
+  readonly focusEndLineNumber: number | null
+  readonly kind: AnnotationKind
+  readonly colorIndex: number | null
+  readonly unmatched: boolean
+  readonly error: string | null
   readonly quote: string | null
   readonly comment: string
   readonly status: AnnotationStatus
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+export function annotationReference(annotation: ReviewAnnotation, options?: { readonly focus: boolean }): string {
+  const path = annotation.filePath
+    ? `/${annotation.filePath.split('/').map(encodeURIComponent).join('/')}`
+    : ''
+  const startLine = (options?.focus ? annotation.focusLineNumber : null) ?? annotation.lineNumber
+  const endLine = (options?.focus ? annotation.focusEndLineNumber : null) ?? annotation.endLineNumber
+  const end = endLine && endLine !== startLine
+    ? `-L${endLine}`
+    : ''
+  const line = startLine ? `#L${startLine}${end}` : ''
+  return `coderuler://${annotation.proposalId}@${annotation.revision}${path}${line}`
 }
 
 export interface WorkspaceProposalSummary {
@@ -231,12 +258,40 @@ function mapAnnotationRow(row: Record<string, unknown>): ReviewAnnotation {
     hunkIndex: typeof row.hunk_index === 'number' ? row.hunk_index : null,
     lineSide: row.line_side ? (String(row.line_side) as AnnotationLineSide) : null,
     lineNumber: typeof row.line_number === 'number' ? row.line_number : null,
+    endLineNumber: typeof row.end_line_number === 'number' ? row.end_line_number : null,
+    startOffset: typeof row.start_offset === 'number' ? row.start_offset : null,
+    endOffset: typeof row.end_offset === 'number' ? row.end_offset : null,
+    focusStartOffset: typeof row.focus_start_offset === 'number' ? row.focus_start_offset : null,
+    focusEndOffset: typeof row.focus_end_offset === 'number' ? row.focus_end_offset : null,
+    focusQuote: typeof row.focus_quote === 'string' ? row.focus_quote : null,
+    focusLineNumber: typeof row.focus_line_number === 'number' ? row.focus_line_number : null,
+    focusEndLineNumber: typeof row.focus_end_line_number === 'number' ? row.focus_end_line_number : null,
+    kind: (row.kind ?? 'note') as AnnotationKind,
+    colorIndex: typeof row.color_index === 'number' ? row.color_index : null,
+    unmatched: row.unmatched === 1,
+    error: typeof row.error === 'string' ? row.error : null,
     quote: typeof row.quote === 'string' ? row.quote : null,
     comment: String(row.comment),
-    status: String(row.status) as AnnotationStatus,
+    status: (row.status === 'open' ? row.phase ?? 'open' : row.status) as AnnotationStatus,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   }
+}
+
+const SELECT_ANNOTATION = `SELECT a.*, i.kind, i.color_index, i.start_offset, i.end_offset, i.end_line_number,
+                                  i.focus_start_offset, i.focus_end_offset, i.focus_quote,
+                                  i.focus_line_number, i.focus_end_line_number,
+                                  i.unmatched, i.phase, i.error
+                           FROM review_annotations a
+                           LEFT JOIN review_inline_anchors i USING (annotation_id)`
+
+export function nextAnnotationColor(db: StateDatabase, projectId: string, worktreeId: string, proposalId: string): number {
+  const row = db.stmt(
+    `SELECT COALESCE(MAX(i.color_index) + 1, 0) AS color_index
+     FROM review_inline_anchors i JOIN review_annotations a USING (annotation_id)
+     WHERE a.project_id = ? AND a.worktree_id = ? AND a.proposal_id = ?`,
+  ).get(projectId, worktreeId, proposalId) as { color_index: number }
+  return row.color_index
 }
 
 export class HunkReviewService {
@@ -315,15 +370,20 @@ export class HunkReviewService {
     const { projectId, worktreeId } = this.proposals.ensureProject(binding)
     const rows = this.storage
       .stmt(
-        `SELECT annotation_id, project_id, worktree_id, proposal_id, revision,
-                file_path, hunk_index, line_side, line_number, quote, comment, status,
-                created_at, updated_at
-         FROM review_annotations
-         WHERE project_id = ? AND worktree_id = ? AND proposal_id = ? AND revision = ?
-         ORDER BY created_at ASC`,
+        `${SELECT_ANNOTATION}
+         WHERE a.project_id = ? AND a.worktree_id = ? AND a.proposal_id = ? AND a.revision = ?
+         ORDER BY a.rowid ASC`,
       )
       .all(projectId, worktreeId, proposalId, revision) as Array<Record<string, unknown>>
     return rows.map(mapAnnotationRow)
+  }
+
+  getAnnotation(binding: ProjectBinding, annotationId: string): ReviewAnnotation | null {
+    const { projectId, worktreeId } = this.proposals.ensureProject(binding)
+    const row = this.storage.stmt(
+      `${SELECT_ANNOTATION} WHERE a.annotation_id = ? AND a.project_id = ? AND a.worktree_id = ?`,
+    ).get(annotationId, projectId, worktreeId) as Record<string, unknown> | undefined
+    return row ? mapAnnotationRow(row) : null
   }
 
   addAnnotation(
@@ -335,12 +395,18 @@ export class HunkReviewService {
       readonly hunkIndex?: number | null
       readonly lineSide?: AnnotationLineSide | null
       readonly lineNumber?: number | null
+      readonly endLineNumber?: number | null
+      readonly startOffset?: number | null
+      readonly endOffset?: number | null
+      readonly focusStartOffset?: number | null
+      readonly focusEndOffset?: number | null
+      readonly kind?: AnnotationKind
       readonly quote?: string | null
       readonly comment: string
     },
   ): ReviewAnnotation {
     const comment = input.comment.trim()
-    if (!comment) {
+    if (!comment && !input.kind) {
       throw new Error('Annotation comment must be a non-empty string.')
     }
     const { projectId, worktreeId } = this.proposals.ensureProject(binding)
@@ -354,11 +420,50 @@ export class HunkReviewService {
       input.lineSide === 'old' || input.lineSide === 'new' || input.lineSide === 'context'
         ? input.lineSide
         : null
-    const lineNumber =
+    let lineNumber =
       typeof input.lineNumber === 'number' && Number.isInteger(input.lineNumber) && input.lineNumber > 0
         ? input.lineNumber
         : null
-    const quote = typeof input.quote === 'string' && input.quote.length > 0 ? input.quote.slice(0, 400) : null
+    let quote = typeof input.quote === 'string' && input.quote.length > 0 ? input.quote.slice(0, 400) : null
+    let endLineNumber: number | null = null
+    let focusQuote: string | null = null
+    let focusLineNumber: number | null = null
+    let focusEndLineNumber: number | null = null
+    if (input.kind) {
+      const review = this.proposals.getReview({ ...binding, proposalId: input.proposalId })
+      const file = review?.files.find((item) => item.path === input.filePath)
+      const source = lineSide === 'old' ? file?.beforeText : file?.afterText
+      const start = input.startOffset
+      const end = input.endOffset
+      if (review?.revision !== input.revision || source == null || (lineSide !== 'old' && lineSide !== 'new') ||
+          typeof start !== 'number' || typeof end !== 'number' || !Number.isInteger(start) || !Number.isInteger(end) ||
+          start < 0 || end <= start || end - start > 16_000) {
+        throw new Error('标记范围已失效，请在当前提案中重新选择。')
+      }
+      const text = normalizeReviewText(source)
+      const selected = text.slice(start, end)
+      if (end > text.length || !selected.trim() || !isWellFormedReviewText(selected) || (input.quote && input.quote !== selected)) {
+        throw new Error('选中文字和当前提案不一致，请重新选择。')
+      }
+      quote = selected
+      lineNumber = reviewTextLine(text, start)
+      endLineNumber = reviewTextLine(text, end - 1)
+      if (input.kind === 'question' && (input.focusStartOffset != null || input.focusEndOffset != null)) {
+        const focusStart = input.focusStartOffset
+        const focusEnd = input.focusEndOffset
+        if (typeof focusStart !== 'number' || typeof focusEnd !== 'number' ||
+          !Number.isInteger(focusStart) || !Number.isInteger(focusEnd) ||
+          focusStart < start || focusEnd > end || focusEnd <= focusStart) {
+          throw new Error('提问所选文字已变化，请重新选择。')
+        }
+        focusQuote = text.slice(focusStart, focusEnd)
+        if (!focusQuote.trim() || !isWellFormedReviewText(focusQuote)) {
+          throw new Error('请选择要提问的文字。')
+        }
+        focusLineNumber = reviewTextLine(text, focusStart)
+        focusEndLineNumber = reviewTextLine(text, focusEnd - 1)
+      }
+    }
 
     this.storage.inTransaction(() => {
       this.storage
@@ -384,45 +489,52 @@ export class HunkReviewService {
           now,
           now,
         )
+      if (input.kind) {
+        const colorIndex = nextAnnotationColor(this.storage, projectId, worktreeId, input.proposalId)
+        this.storage.stmt(
+          `INSERT INTO review_inline_anchors (
+             annotation_id, kind, color_index, start_offset, end_offset, end_line_number,
+             focus_start_offset, focus_end_offset, focus_quote, focus_line_number, focus_end_line_number
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          annotationId, input.kind, colorIndex, input.startOffset ?? null, input.endOffset ?? null, endLineNumber,
+          focusQuote === null ? null : input.focusStartOffset ?? null,
+          focusQuote === null ? null : input.focusEndOffset ?? null,
+          focusQuote, focusLineNumber, focusEndLineNumber,
+        )
+      }
     })
 
-    const row = this.storage
-      .stmt(
-        `SELECT annotation_id, project_id, worktree_id, proposal_id, revision,
-                file_path, hunk_index, line_side, line_number, quote, comment, status,
-                created_at, updated_at
-         FROM review_annotations WHERE annotation_id = ?`,
-      )
-      .get(annotationId) as Record<string, unknown>
-    return mapAnnotationRow(row)
+    return this.getAnnotation(binding, annotationId)!
   }
 
-  updateAnnotation(annotationId: string, comment: string): ReviewAnnotation | null {
+  updateAnnotation(annotationId: string, comment: string, kind?: AnnotationKind): ReviewAnnotation | null {
     const trimmed = comment.trim()
-    if (!trimmed) {
-      throw new Error('Annotation comment must be a non-empty string.')
-    }
     const now = new Date().toISOString()
-    const res = this.storage.inTransaction(() => {
-      return this.storage
-        .stmt(`UPDATE review_annotations SET comment = ?, updated_at = ? WHERE annotation_id = ?`)
+    return this.storage.inTransaction(() => {
+      const existing = this.storage.stmt(`${SELECT_ANNOTATION} WHERE a.annotation_id = ?`)
+        .get(annotationId) as Record<string, unknown> | undefined
+      if (!existing || existing.phase || existing.status !== 'open' || (!existing.kind && !trimmed)) return null
+      this.storage.stmt(`UPDATE review_annotations SET comment = ?, updated_at = ? WHERE annotation_id = ?`)
         .run(trimmed, now, annotationId)
+      this.storage.stmt(
+        `UPDATE review_inline_anchors SET kind = COALESCE(?, kind), error = NULL WHERE annotation_id = ?`,
+      ).run(kind ?? null, annotationId)
+      const row = this.storage.stmt(`${SELECT_ANNOTATION} WHERE a.annotation_id = ?`)
+        .get(annotationId) as Record<string, unknown>
+      return mapAnnotationRow(row)
     })
-    if (Number(res.changes) === 0) return null
-    const row = this.storage
-      .stmt(
-        `SELECT annotation_id, project_id, worktree_id, proposal_id, revision,
-                file_path, hunk_index, line_side, line_number, quote, comment, status,
-                created_at, updated_at
-         FROM review_annotations WHERE annotation_id = ?`,
-      )
-      .get(annotationId) as Record<string, unknown> | undefined
-    return row ? mapAnnotationRow(row) : null
   }
 
   deleteAnnotation(annotationId: string): boolean {
     const res = this.storage.inTransaction(() => {
-      return this.storage.stmt(`DELETE FROM review_annotations WHERE annotation_id = ?`).run(annotationId)
+      return this.storage.stmt(
+        `DELETE FROM review_annotations WHERE annotation_id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM review_inline_anchors i WHERE i.annotation_id = review_annotations.annotation_id
+             AND i.phase IS NOT NULL
+         )`,
+      ).run(annotationId)
     })
     return Number(res.changes) > 0
   }
@@ -692,6 +804,7 @@ export class HunkReviewService {
         evidenceVersion: `${existing.evidenceVersion} (rebased after ${childProposalId})`,
         changes: remainingChanges,
         requestReviewNow: true,
+        approvedHunks: selectedByPath,
       })
       if (!revised.ok) {
         return {
@@ -790,6 +903,7 @@ export class HunkReviewService {
       readonly revision: number
       readonly digest: string
       readonly generalComment?: string
+      readonly feedbackInConversation?: boolean
       readonly sessionId?: string
     },
   ): ReturnReviewResult {
@@ -822,10 +936,10 @@ export class HunkReviewService {
 
     const openAnnotations = this
       .listAnnotations(binding, args.proposalId, args.revision)
-      .filter((a) => a.status === 'open')
+      .filter((a) => a.status === 'open' && a.kind !== 'mark' && !!a.comment.trim())
     const generalComment = args.generalComment?.trim() ?? ''
 
-    if (openAnnotations.length === 0 && !generalComment) {
+    if (openAnnotations.length === 0 && !generalComment && !args.feedbackInConversation) {
       return {
         ok: false,
         status: 400,
@@ -834,10 +948,14 @@ export class HunkReviewService {
       }
     }
 
+    const feedbackSource = args.feedbackInConversation ? '当前会话中的用户意见及已有审阅批注' : '审阅批注'
     const lines: string[] = [
-      `请 Spec 角色根据审阅批注修订提案 \`${args.proposalId}@${args.revision}\`（短码 \`${existing.shortCode}\`，标题：${existing.title}）：`,
+      `请 Spec 角色根据${feedbackSource}修订提案 \`${args.proposalId}@${args.revision}\`（短码 \`${existing.shortCode}\`，标题：${existing.title}）：`,
       `工作区：\`${binding.worktreeRoot}\``,
     ]
+    if (args.feedbackInConversation && openAnnotations.length === 0 && !generalComment) {
+      lines.push('若当前会话尚无针对本提案的修改意见，先等待用户补充再修订。')
+    }
     if (generalComment) {
       lines.push('', `### 总体修订意见`, generalComment)
     }
@@ -884,13 +1002,10 @@ export class HunkReviewService {
 
     const now = new Date().toISOString()
     this.storage.inTransaction(() => {
-      this.storage
-        .stmt(
-          `UPDATE review_annotations
-           SET status = 'submitted', updated_at = ?
-           WHERE project_id = ? AND worktree_id = ? AND proposal_id = ? AND revision = ? AND status = 'open'`,
-        )
-        .run(now, existing.projectId, existing.worktreeId, args.proposalId, args.revision)
+      const submit = this.storage.stmt(
+        "UPDATE review_annotations SET status = 'submitted', updated_at = ? WHERE annotation_id = ? AND status = 'open'",
+      )
+      for (const annotation of openAnnotations) submit.run(now, annotation.annotationId)
     })
 
     const refreshed = this.proposals.getReview({

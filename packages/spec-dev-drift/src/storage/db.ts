@@ -167,6 +167,80 @@ const V3_CONTROL_AND_ANALYTICS_DDL = `
   );
 `
 
+// Independent of revision state so earlier readers can still use the same v3 database.
+const REVIEW_SESSIONS_DDL = `
+  CREATE TABLE IF NOT EXISTS proposal_review_sessions (
+    project_id TEXT NOT NULL,
+    worktree_id TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (project_id, worktree_id, proposal_id),
+    FOREIGN KEY (project_id, worktree_id, proposal_id)
+      REFERENCES proposals(project_id, worktree_id, proposal_id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_proposal_review_session
+    ON proposal_review_sessions(session_id);
+`
+
+const INLINE_REVIEW_DDL = `
+  CREATE TABLE IF NOT EXISTS review_inline_anchors (
+    annotation_id TEXT PRIMARY KEY REFERENCES review_annotations(annotation_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('mark', 'note', 'question')),
+    color_index INTEGER NOT NULL,
+    start_offset INTEGER,
+    end_offset INTEGER,
+    end_line_number INTEGER,
+    focus_start_offset INTEGER,
+    focus_end_offset INTEGER,
+    focus_quote TEXT,
+    focus_line_number INTEGER,
+    focus_end_line_number INTEGER,
+    unmatched INTEGER NOT NULL DEFAULT 0,
+    phase TEXT CHECK (phase IN ('queued', 'processing')),
+    error TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS review_annotation_edits (
+    revision_id TEXT PRIMARY KEY REFERENCES revisions(revision_id) ON DELETE CASCADE,
+    annotation_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    previous_revision INTEGER NOT NULL,
+    start_offset INTEGER NOT NULL,
+    end_offset INTEGER NOT NULL,
+    text TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS review_discussion_turns (
+    turn_id TEXT PRIMARY KEY,
+    annotation_id TEXT NOT NULL REFERENCES review_annotations(annotation_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('ask', 'edit')),
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL DEFAULT '',
+    steering_json TEXT NOT NULL DEFAULT '[]',
+    model_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'complete', 'stopped', 'error')),
+    error TEXT,
+    generation INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_review_discussion_annotation
+    ON review_discussion_turns(annotation_id);
+
+  CREATE TABLE IF NOT EXISTS review_discussion_pauses (
+    annotation_id TEXT PRIMARY KEY REFERENCES review_annotations(annotation_id) ON DELETE CASCADE
+  );
+
+  CREATE TRIGGER IF NOT EXISTS discard_resolved_review_discussion
+    AFTER UPDATE OF status ON review_annotations
+    WHEN NEW.status = 'resolved' AND OLD.status <> 'resolved'
+    BEGIN
+      DELETE FROM review_discussion_turns WHERE annotation_id = NEW.annotation_id;
+      DELETE FROM review_discussion_pauses WHERE annotation_id = NEW.annotation_id;
+    END;
+`
+
 export class StateDatabase {
   readonly dbPath: string
   readonly db: DatabaseSync
@@ -182,6 +256,8 @@ export class StateDatabase {
     this.db = new DatabaseSync(this.dbPath)
     this.configurePragmas()
     this.ensureSchema(existedBefore)
+    this.db.exec(REVIEW_SESSIONS_DDL)
+    this.db.exec(INLINE_REVIEW_DDL)
   }
 
   private configurePragmas(): void {

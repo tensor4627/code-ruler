@@ -1,7 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join, posix, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+const require = createRequire(import.meta.url)
 
 function collectJsFiles(rootDir, curDir, out) {
   for (const ent of readdirSync(curDir, { withFileTypes: true })) {
@@ -40,6 +43,13 @@ export function buildClientBundle(options = {}) {
       const body = readFileSync(f.abs, 'utf8')
       return `  ${JSON.stringify(f.rel)}: function(module, exports, require) {\n${body}\n  }`
     })
+    const markedManifestPath = require.resolve('marked/package.json', { paths: [pkgDir] })
+    const markedManifest = JSON.parse(readFileSync(markedManifestPath, 'utf8'))
+    const markedDir = dirname(markedManifestPath)
+    const markedLicense = readFileSync(join(markedDir, 'LICENSE.md'), 'utf8').replaceAll('*/', '* /')
+    const markedBrowser = readFileSync(join(markedDir, markedManifest.browser), 'utf8')
+      .replace(/^\/\/# sourceMappingURL=.*$/m, '')
+    moduleEntries.push(`  "marked": function(module, exports) {\n/*!\n${markedLicense}\n*/\n${markedBrowser}\n  }`)
 
     const bundle = `window.__ModuleLoader__.load({id:${JSON.stringify(manifest.name)},factory:function(hostRequire){
 var __modules = {
@@ -73,8 +83,9 @@ function __resolveRel(fromId, spec) {
 }
 function __makeRequire(fromId) {
   return function(spec) {
-    if (typeof spec === 'string' && (spec.indexOf('./') === 0 || spec.indexOf('../') === 0)) {
-      var target = __resolveRel(fromId, spec);
+    var isRelative = typeof spec === 'string' && (spec.indexOf('./') === 0 || spec.indexOf('../') === 0);
+    var target = isRelative ? __resolveRel(fromId, spec) : spec;
+    if (isRelative || Object.hasOwn(__modules, target)) {
       if (__cache[target]) return __cache[target].exports;
       var fn = __modules[target];
       if (!fn) throw new Error(${JSON.stringify(manifest.name + '-client')}+': missing module '+target);

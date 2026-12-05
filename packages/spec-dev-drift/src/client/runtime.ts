@@ -33,6 +33,9 @@ export interface ClientSessionBinding {
 
 export interface ClientSessionsService {
   binding?(sessionId: string): ClientSessionBinding | undefined
+  readonly list?: {
+    getSnapshot(): { readonly byId: Readonly<Record<string, { readonly cwd?: string }>> }
+  }
   scope?(sessionId: string): {
     get?<T = unknown>(serviceName: string): T | undefined
   } | undefined

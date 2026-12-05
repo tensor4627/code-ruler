@@ -1,4 +1,5 @@
 import {
+  fetchPendingReviews,
   getSharedStateSnapshot,
   mutateSharedState,
   subscribeSharedState,
@@ -30,9 +31,10 @@ function ShieldIcon() {
   )
 }
 
-export function CodeRulerComposerToggle() {
+export function CodeRulerComposerToggle({ sessionId }: { readonly sessionId?: string }) {
   const [snap, setSnap] = React.useState(getSharedStateSnapshot)
   const [busy, setBusy] = React.useState(false)
+  const [pending, setPending] = React.useState<{ readonly sessionId: string; readonly count: number } | null>(null)
 
   React.useEffect(() => {
     setSnap(getSharedStateSnapshot())
@@ -41,7 +43,38 @@ export function CodeRulerComposerToggle() {
     })
   }, [])
 
+  React.useEffect(() => {
+    if (!sessionId) return
+    const abort = new AbortController()
+    let loading = false
+    const refresh = async () => {
+      if (loading || document.visibilityState === 'hidden') return
+      loading = true
+      try {
+        const { count } = await fetchPendingReviews(sessionId, abort.signal)
+        if (!abort.signal.aborted) {
+          setPending((previous) => previous?.sessionId === sessionId && previous.count === count
+            ? previous
+            : { sessionId, count })
+        }
+      } catch {
+        // Keep the last known count when the host is temporarily unavailable.
+      } finally {
+        loading = false
+      }
+    }
+    const timer = window.setInterval(() => void refresh(), 2000)
+    document.addEventListener('visibilitychange', refresh)
+    void refresh()
+    return () => {
+      abort.abort()
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [sessionId])
+
   const enabled = snap.state?.preferences.autoDispatchEnabled ?? false
+  const pendingCount = pending && pending.sessionId === sessionId ? pending.count : 0
   const roles = snap.state?.roles
   const summaryTitle = roles
     ? [
@@ -64,8 +97,8 @@ export function CodeRulerComposerToggle() {
     'button',
     {
       type: 'button',
-      className: `cr-composer-pill${enabled ? ' is-on' : ''}`,
-      title: summaryTitle,
+      className: `cr-composer-pill${enabled ? ' is-on' : ''}${pendingCount > 0 ? ' is-pending' : ''}`,
+      title: pendingCount > 0 ? `当前会话有 ${pendingCount} 项待审阅。\n${summaryTitle}` : summaryTitle,
       disabled: busy,
       'aria-pressed': enabled,
       onClick: handleToggle,
@@ -73,6 +106,6 @@ export function CodeRulerComposerToggle() {
     h(ShieldIcon, null),
     h('span', null, 'CodeRuler'),
     h('span', { className: 'cr-dot' }),
-    h('span', null, enabled ? '自动派发' : '手动'),
+    h('span', { 'aria-live': 'polite' }, pendingCount > 0 ? '待审阅' : enabled ? '自动派发' : '手动'),
   )
 }

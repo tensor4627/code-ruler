@@ -3,23 +3,28 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
+import { UsageAnalyticsService } from '../src/analytics/usage.ts'
 import { ArchiveService } from '../src/archives/service.ts'
 import { CaseService } from '../src/cases/service.ts'
 import type {
   DshHttpIncomingRequest,
   DshHttpServerResponse,
   DshPluginContext,
+  DshToolDefinition,
 } from '../src/host/dsh-types.ts'
 import {
   CODE_RULER_ARCHIVES_PATH,
   CODE_RULER_ARCHIVES_PRECEDENT_PATH,
   CODE_RULER_ARCHIVES_SAVE_PATH,
+  CODE_RULER_PENDING_REVIEWS_PATH,
   CODE_RULER_REVIEWS_ACTION_PATH,
   CODE_RULER_REVIEWS_ANNOTATE_PATH,
   CODE_RULER_REVIEWS_PATH,
   registerCodeRulerHttpApi,
 } from '../src/host/http-api.ts'
+import { registerSddTools } from '../src/host/tools.ts'
 import { HunkReviewService, reconstructSelectedFileText } from '../src/proposals/hunk-review.ts'
 import { ProposalService } from '../src/proposals/service.ts'
 import { StateDatabase } from '../src/storage/db.ts'
@@ -61,6 +66,378 @@ async function callRoute(
   await handler(req, res)
   return { status: statusCode, json: out ? JSON.parse(out) : null }
 }
+
+test('the annotation route binds changes to the current workspace and submits a scoped Spec revision', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdd-annotation-route-'))
+  const db = new StateDatabase(join(root, 'db'))
+  const wt = join(root, 'wt')
+  mkdirSync(wt)
+  const routes = new Map<string, (req: any, res: any) => any>()
+  const tools = new Map<string, DshToolDefinition>()
+  const requests: Array<{ readonly tools: readonly unknown[]; readonly messages: readonly { readonly content: { readonly text: string }[] }[] }> = []
+  const llm = {
+    listProviders: () => [],
+    listModels: async () => [],
+    async *stream(options: (typeof requests)[number]) {
+      requests.push(options)
+      yield { type: 'text-delta', text: '{"replacement":"Revised"}', index: 0 }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const ctx: DshPluginContext = {
+    commands: { register: () => () => {} },
+    agents: {
+      get: (id) => id === 'my-session' ? {
+        id,
+        options: { provider: 'test-provider', model: 'test-model' },
+        session: { id, header: { id, cwd: wt } },
+      } : undefined,
+    },
+    llm,
+    tools: {
+      register(definition) {
+        tools.set(definition.name, definition)
+        return () => tools.delete(definition.name)
+      },
+      guard: () => () => {},
+    },
+    webServer: {
+      register: (route) => {
+        routes.set(route.path, route.handler)
+        return () => routes.delete(route.path)
+      },
+    },
+    connection: { requestRejection: (req) => (req.headers['x-auth'] === 'ok' ? undefined : 401) },
+  }
+  const dispose = registerCodeRulerHttpApi(ctx, () => db)
+  const disposeTools = registerSddTools(ctx, () => db)
+  try {
+    const proposal = new ProposalService(db).createProposal({
+      projectRoot: wt,
+      worktreeRoot: wt,
+      title: 'Focused review',
+      rationale: 'Test the review route',
+      evidenceVersion: '1',
+      changes: [{ path: 'SPEC.md', afterText: 'Selected only.\n' }],
+    })
+    assert.ok(proposal.ok)
+    const review = proposal.review
+    const body = { sessionId: 'my-session', proposalId: review.proposalId, revision: review.revision, digest: review.reviewDigest }
+    const annotate = (fields: Record<string, unknown>, authenticated = true) => callRoute(
+      routes, CODE_RULER_REVIEWS_ANNOTATE_PATH, 'POST', { ...body, ...fields }, authenticated,
+    )
+    const added = await annotate({
+      action: 'add',
+      kind: 'note',
+      filePath: 'SPEC.md',
+      lineSide: 'new',
+      startOffset: 0,
+      endOffset: 8,
+      comment: 'Improve the selected phrase.',
+    })
+    assert.equal(added.status, 200)
+    const annotationId = added.json.annotation.annotationId
+    const mark = await annotate({ action: 'add', kind: 'mark', filePath: 'SPEC.md', lineSide: 'new', startOffset: 9, endOffset: 13 })
+    assert.equal(mark.status, 200)
+    assert.equal((await annotate({ action: 'update', projectRoot: root, annotationId, comment: 'Wrong workspace' })).status, 404)
+    assert.equal((await annotate({ action: 'process', annotationId }, false)).status, 401)
+    assert.equal((await annotate({ action: 'process', annotationId })).json.queued, 1)
+    await setImmediate()
+    const active = await callRoute(routes, `${CODE_RULER_REVIEWS_PATH}?sessionId=my-session`, 'GET')
+    assert.equal(active.json.activeReview.revision, 2)
+    assert.equal(active.json.activeReview.files[0].afterText, 'Revised only.\n')
+    assert.equal(active.json.lastAnnotationEdit.text, 'Revised')
+    const markerTool = tools.get('sdd_review_markers')
+    assert.ok(markerTool)
+    const markerResolution = await markerTool.execute({ numbers: [1] }, {
+      callId: 'resolve-mark',
+      name: markerTool.name,
+      arguments: { numbers: [1] },
+      agent: ctx.agents?.get('my-session'),
+      signal: new AbortController().signal,
+    })
+    assert.deepEqual(markerResolution, {
+      proposalId: review.proposalId,
+      revision: 2,
+      markers: [{ number: 1, reference: `coderuler://${review.proposalId}@2/SPEC.md#L1`, quote: 'only' }],
+    })
+    assert.deepEqual(requests[0].tools, [])
+    assert.deepEqual(JSON.parse(requests[0].messages[0].content[0].text), {
+      reference: `coderuler://${review.proposalId}@1/SPEC.md#L1`,
+      side: 'new',
+      instruction: 'Improve the selected phrase.',
+      editableText: 'Selected',
+    })
+  } finally {
+    disposeTools()
+    dispose()
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('discussion can send explicit and natural-language edits through the same annotation queue', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdd-discussion-review-edit-'))
+  const db = new StateDatabase(join(root, 'db'))
+  const wt = join(root, 'wt')
+  mkdirSync(wt)
+  const binding = { projectRoot: wt, worktreeRoot: wt }
+  const routes = new Map<string, (req: any, res: any) => any>()
+  const editRequests: Array<{ model: string; prompt: Record<string, unknown> }> = []
+  const sessionId = 'discussion-session'
+  const ctx: DshPluginContext = {
+    commands: { register: () => () => {} },
+    agents: {
+      get: (id) => id === sessionId ? {
+        id, options: { provider: 'test', model: 'configured' }, session: { id, header: { id, cwd: wt } },
+      } : undefined,
+    },
+    llm: {
+      listProviders: () => [{ id: 'test', name: 'Test' }],
+      listModels: async () => [{ id: 'temporary', provider: 'test', name: 'Temporary' }],
+      async *stream(request: any) {
+        const prompt = JSON.parse(request.messages.at(-1).content[0].text)
+        if ('editableText' in prompt) {
+          editRequests.push({ model: request.model, prompt })
+          yield { type: 'text-delta', text: '{"replacement":"Updated"}', index: 0 }
+        } else if (prompt.question === '请直接修改所选文字。') {
+          yield { type: 'text-delta', text: 'CODE_RULER_', index: 0 }
+          yield { type: 'text-delta', text: 'EDIT_REQUEST', index: 0 }
+        } else {
+          yield { type: 'text-delta', text: '讨论回答', index: 0 }
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    } as DshPluginContext['llm'],
+    webServer: {
+      register(route) {
+        routes.set(route.path, route.handler)
+        return () => routes.delete(route.path)
+      },
+    },
+    connection: { requestRejection: (req) => req.headers['x-auth'] === 'ok' ? undefined : 401 },
+  }
+  const dispose = registerCodeRulerHttpApi(ctx, () => db)
+  try {
+    const proposals = new ProposalService(db)
+    const reviews = new HunkReviewService(db)
+    const discussion = '/code-ruler/reviews/question'
+    for (const action of ['ask', 'edit'] as const) {
+      const proposalId = `SP-discussion-${action}`
+      assert.ok(proposals.createProposal({
+        ...binding, proposalId, title: action, rationale: 'Test scoped revision', evidenceVersion: '1',
+        changes: [{ path: 'SPEC.md', afterText: 'Target stays in scope.\n' }],
+      }).ok)
+      const annotation = reviews.addAnnotation(binding, {
+        proposalId, revision: 1, filePath: 'SPEC.md', lineSide: 'new', kind: 'question', startOffset: 0, endOffset: 6, comment: '',
+      })
+      const other = reviews.addAnnotation(binding, {
+        proposalId, revision: 1, filePath: 'SPEC.md', lineSide: 'new', kind: 'question', startOffset: 7, endOffset: 12, comment: '',
+      })
+      const params = { sessionId, annotationId: annotation.annotationId }
+      const post = (message: Record<string, unknown>) => callRoute(routes, discussion, 'POST', { ...params, ...message })
+      const read = (annotationId = annotation.annotationId) => callRoute(
+        routes, `${discussion}?${new URLSearchParams({ sessionId, annotationId })}`, 'GET',
+      )
+      await post({ action: 'ask', question: '先解释一下。' })
+      await callRoute(routes, discussion, 'POST', { sessionId, annotationId: other.annotationId, action: 'ask', question: '保留这条。' })
+      await setImmediate()
+      assert.equal((await read()).json.messages.at(-1).text, '讨论回答')
+      assert.equal((await post({ action, question: '请直接修改所选文字。', model: { provider: 'test', model: 'temporary' } })).status, 200)
+      await setImmediate()
+      const revised = proposals.getReview({ ...binding, proposalId })
+      assert.equal(revised?.revision, 2)
+      assert.equal(revised?.files[0].afterText, 'Updated stays in scope.\n')
+      assert.equal((await read()).status, 404)
+      assert.equal((await read(other.annotationId)).json.messages.at(-1).text, '讨论回答')
+      assert.equal(editRequests.at(-1)?.model, 'temporary')
+      assert.equal(editRequests.at(-1)?.prompt.instruction, '请直接修改所选文字。')
+      assert.deepEqual(editRequests.at(-1)?.prompt.discussionContext, [
+        { role: 'user', text: '先解释一下。' },
+        { role: 'assistant', text: '讨论回答' },
+      ])
+    }
+  } finally {
+    dispose()
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a Spec child review request lights only its root session until the proposal is resolved', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sdd-session-review-'))
+  const db = new StateDatabase(join(root, 'db'))
+  const wt = join(root, 'wt')
+  mkdirSync(wt)
+  try {
+    const routes = new Map<string, (req: any, res: any) => any>()
+    const tools = new Map<string, DshToolDefinition>()
+    const ctx: DshPluginContext = {
+      commands: { register: () => () => {} },
+      webServer: {
+        register: (route) => {
+          routes.set(route.path, route.handler)
+          return () => routes.delete(route.path)
+        },
+      },
+      connection: { requestRejection: (req) => (req.headers['x-auth'] === 'ok' ? undefined : 401) },
+      tools: {
+        register(definition) {
+          tools.set(definition.name, definition)
+          return () => tools.delete(definition.name)
+        },
+        guard: () => () => {},
+      },
+    }
+    registerCodeRulerHttpApi(ctx, () => db)
+    registerSddTools(ctx, () => db)
+    new UsageAnalyticsService(db).recordDispatchLineage({
+      sessionId: 'helper-session', rootSessionId: 'root-session', parentSessionId: 'spec-session',
+      projectRoot: wt, role: 'spec', tier: 'helper',
+    })
+    const invoke = (name: string, sessionId: string, args: Record<string, unknown>) => {
+      const tool = tools.get(name)
+      assert.ok(tool)
+      return tool.execute(args, {
+        name, callId: 'review-call', arguments: args, signal: new AbortController().signal,
+        agent: { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: wt, parentSession: 'spec-session' } } },
+      })
+    }
+    const pending = (sessionId: string, authenticated = true) =>
+      callRoute(routes, `${CODE_RULER_PENDING_REVIEWS_PATH}?sessionId=${sessionId}`, 'GET', undefined, authenticated)
+    const binding = { projectRoot: wt, worktreeRoot: wt }
+    const proposals = new ProposalService(db)
+    const proposalId = 'SP-SESSION-REVIEW'
+    const draft = proposals.createProposal({
+      ...binding, proposalId, title: 'Pending review', rationale: 'Verify the notification',
+      evidenceVersion: '1', changes: [{ path: 'spec.md', afterText: '# Draft\n' }],
+      requestReviewNow: false,
+    })
+    assert.ok(draft.ok)
+    assert.equal((await pending('root-session')).json.count, 0)
+
+    await invoke('sdd_request_review', 'helper-session', { proposalId })
+    assert.equal((await pending('root-session', false)).status, 401)
+    assert.equal((await pending('root-session')).json.count, 1)
+    assert.equal((await pending('spec-session')).json.count, 0)
+    assert.equal((await pending('other-session')).json.count, 0)
+    await invoke('sdd_request_review', 'other-session', { proposalId })
+    assert.equal((await pending('root-session')).json.count, 1)
+
+    const returnAction = {
+      action: 'return_to_spec', projectRoot: wt, sessionId: 'root-session',
+      proposalId, revision: 1, digest: draft.review.reviewDigest,
+    }
+    const missingFeedback = await callRoute(routes, CODE_RULER_REVIEWS_ACTION_PATH, 'POST', returnAction)
+    assert.equal(missingFeedback.json.code, 'feedback_required')
+    assert.equal((await pending('root-session')).json.count, 1)
+
+    const returned = await callRoute(routes, CODE_RULER_REVIEWS_ACTION_PATH, 'POST', {
+      ...returnAction, feedbackInConversation: true,
+    })
+    assert.equal(returned.status, 200)
+    assert.equal(returned.json.review.state, 'returned')
+    assert.match(returned.json.revisionPrompt, /当前会话中的用户意见/)
+    assert.match(returned.json.revisionPrompt, /先等待用户补充/)
+    assert.equal((await pending('root-session')).json.count, 0)
+  } finally {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('reviews return fresh snapshots after Spec submits a draft or revision and skip unchanged workspaces', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'sdd-review-changes-'))
+  const db = new StateDatabase(join(root, 'db'))
+  t.after(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const wt = join(root, 'wt')
+  const other = join(root, 'other')
+  mkdirSync(wt)
+  mkdirSync(other)
+  const binding = { projectRoot: wt, worktreeRoot: wt }
+  const routes = new Map<string, (req: any, res: any) => any>()
+  const ctx: DshPluginContext = {
+    commands: { register: () => () => {} },
+    webServer: {
+      register: (route) => {
+        routes.set(route.path, route.handler)
+        return () => routes.delete(route.path)
+      },
+    },
+    connection: { requestRejection: (req) => (req.headers['x-auth'] === 'ok' ? undefined : 401) },
+  }
+  t.after(registerCodeRulerHttpApi(ctx, () => db))
+  const reviews = (params: Record<string, string>, authenticated = true) =>
+    callRoute(routes, `${CODE_RULER_REVIEWS_PATH}?${new URLSearchParams(params)}`, 'GET', undefined, authenticated)
+  const initial = await reviews({})
+  assert.equal(initial.status, 200)
+  assert.equal(initial.json.projectRoot, null)
+  assert.equal(typeof initial.json.changeToken, 'string')
+  assert.deepEqual((await reviews({ since: initial.json.changeToken })).json, {
+    changeToken: initial.json.changeToken,
+    unchanged: true,
+  })
+
+  const proposals = new ProposalService(db)
+  const input = {
+    ...binding,
+    proposalId: 'SP-REFRESH',
+    title: 'Review refresh',
+    rationale: 'Initial draft',
+    evidenceVersion: '1',
+    changes: [{ path: 'spec.md', afterText: '# Draft\n' }],
+    requestReviewNow: false,
+  }
+  assert.ok(proposals.createProposal(input).ok)
+  const draft = await reviews({ projectRoot: wt, since: initial.json.changeToken })
+  assert.equal(draft.status, 200)
+  assert.equal(draft.json.activeReview.state, 'draft')
+  assert.equal(draft.json.activeReview.files[0].afterText, '# Draft\n')
+
+  assert.ok(proposals.createProposal({ ...input, projectRoot: other, worktreeRoot: other }).ok)
+  const snapshots = t.mock.method(ProposalService.prototype, 'getReview')
+  const knownProjects = t.mock.method(ArchiveService.prototype, 'listKnownProjects')
+  try {
+    const since = draft.json.changeToken
+    const same = await reviews({ projectRoot: wt, since })
+    assert.equal(same.status, 200)
+    assert.deepEqual(same.json, { changeToken: since, unchanged: true })
+    assert.equal(snapshots.mock.callCount(), 0)
+    assert.equal(knownProjects.mock.callCount(), 0)
+    assert.equal((await reviews({ projectRoot: wt, since }, false)).status, 401)
+  } finally {
+    snapshots.mock.restore()
+    knownProjects.mock.restore()
+  }
+
+  assert.ok(proposals.requestReview({ ...binding, proposalId: input.proposalId }).ok)
+  const submitted = await reviews({ projectRoot: wt, since: draft.json.changeToken })
+  assert.notEqual(submitted.json.changeToken, draft.json.changeToken)
+  assert.equal(submitted.json.activeReview.revision, 1)
+  assert.equal(submitted.json.activeReview.state, 'pending_review')
+  assert.equal(submitted.json.activeReview.reviewDigest, draft.json.activeReview.reviewDigest)
+
+  assert.ok(proposals.reviseProposal({
+    ...input, rationale: 'Revised proposal', requestReviewNow: true,
+    changes: [{ path: 'spec.md', afterText: '# Revised\n' }],
+  }).ok)
+  const revised = await reviews({ projectRoot: wt, since: submitted.json.changeToken })
+  assert.notEqual(revised.json.changeToken, submitted.json.changeToken)
+  assert.equal(revised.json.activeReview.revision, 2)
+  assert.equal(revised.json.activeReview.files[0].afterText, '# Revised\n')
+
+  const historical = await reviews({ projectRoot: wt, proposalId: input.proposalId, revision: '1', since: revised.json.changeToken })
+  assert.notEqual(historical.json.changeToken, revised.json.changeToken)
+  assert.equal(historical.json.activeReview.revision, 1)
+  assert.deepEqual((await reviews({ projectRoot: wt, proposalId: input.proposalId, revision: '1', since: historical.json.changeToken })).json, {
+    changeToken: historical.json.changeToken,
+    unchanged: true,
+  })
+})
 
 test('reconstructSelectedFileText preserves exact bytes across partial cherry-picks, CRLF, no-EOF newline, add, and delete', () => {
   const root = mkdtempSync(join(tmpdir(), 'sdd-hunk-recon-'))

@@ -72,7 +72,7 @@ function assertGeminiAndDshCompatibleSchema(node: Record<string, unknown>, path:
   }
 }
 
-test('all 6 exported tool parameter schemas conform to DSH subset, Gemini strict objects, and Codex tools', async () => {
+test('all exported tool parameter schemas conform to DSH subset, Gemini strict objects, and Codex tools', async () => {
   const prevDiag = process.env.SDD_M0_DIAGNOSTICS
   const prevDataDir = process.env.SDD_DATA_DIR
   const root = mkdtempSync(join(tmpdir(), 'sdd-schema-'))
@@ -102,7 +102,7 @@ test('all 6 exported tool parameter schemas conform to DSH subset, Gemini strict
       },
     })
 
-    assert.equal(registeredTools.length, 6)
+    assert.equal(registeredTools.length, 7)
     for (const tool of registeredTools) {
       assertGeminiAndDshCompatibleSchema(tool.parameters, `tool(${tool.name}).parameters`)
     }
@@ -348,7 +348,7 @@ test('package.json & cordis.patch.yml declare release DSH range without LLM/prov
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
 
   assert.equal(manifest.name, 'spec-dev-drift')
-  assert.equal(manifest.version, '0.2.2')
+  assert.equal(manifest.version, '0.2.11')
   assert.equal(manifest.exports?.['./client'], './dist/client/client.js')
   assert.equal(manifest.engines.dsh, '>=0.2.2-rc.3 <1.0.0')
   assert.equal(manifest.dsh?.manifestVersion, 1)

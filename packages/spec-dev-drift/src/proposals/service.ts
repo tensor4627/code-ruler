@@ -8,6 +8,7 @@ import {
   type FileChangeOp,
 } from '../core/digest.ts'
 import type { RevisionState, StateDatabase } from '../storage/db.ts'
+import { migrateReviewAnnotations, type ReviewAnnotationEdit } from './annotation-revisions.ts'
 import { createUnifiedDiff, parseUnifiedDiffHunks, type DiffHunk } from './diff.ts'
 import { captureWorktreeSnapshot, validateUtf8TextBytes, type UnsupportedReason } from './snapshot.ts'
 
@@ -36,6 +37,8 @@ export interface ReviseProposalInput extends ProjectBinding {
   readonly evidenceVersion: string
   readonly changes: readonly FileChangeInput[]
   readonly requestReviewNow?: boolean
+  readonly annotationEdit?: ReviewAnnotationEdit
+  readonly approvedHunks?: ReadonlyMap<string, ReadonlySet<number>>
 }
 
 export type DecisionChoice = 'approve' | 'return' | 'reject'
@@ -422,7 +425,7 @@ export class ProposalService {
     let createdRevision = 0
     let blockedState: RevisionState | null = null
 
-    const txResult = this.storage.inTransaction<'ok' | 'not_found' | 'blocked_state'>(() => {
+    const txResult = this.storage.inTransaction<'ok' | 'not_found' | 'blocked_state' | 'annotation_conflict'>(() => {
       const proposal = this.storage
         .stmt(
           `SELECT proposal_id, current_revision FROM proposals
@@ -446,6 +449,26 @@ export class ProposalService {
       if (currentRevRow && NON_REVISABLE_STATES.has(currentRevRow.state)) {
         blockedState = currentRevRow.state
         return 'blocked_state'
+      }
+
+      const hasAnchors = this.storage.stmt(
+        `SELECT 1 FROM review_annotations a JOIN review_inline_anchors i USING (annotation_id)
+         WHERE a.project_id = ? AND a.worktree_id = ? AND a.proposal_id = ?
+           AND a.revision = ? AND a.status = 'open' LIMIT 1`,
+      ).get(projectId, worktreeId, input.proposalId, proposal.current_revision)
+      const previousReview = input.annotationEdit || hasAnchors
+        ? this.getReview({ ...input, revision: proposal.current_revision })
+        : null
+      if (input.annotationEdit && (
+        !previousReview ||
+        input.annotationEdit.previousRevision !== previousReview.revision ||
+        (previousReview.state !== 'pending_review' && previousReview.state !== 'draft') ||
+        prep.prepared.length !== previousReview.files.length ||
+        prep.prepared.some((file) => !previousReview.files.some(
+          (prior) => prior.path === file.path && prior.beforeSha === file.beforeSha,
+        ))
+      )) {
+        return 'annotation_conflict'
       }
 
       // Supersede any open pending_review or draft revisions for this proposal in this project/worktree.
@@ -497,6 +520,12 @@ export class ProposalService {
         files: prep.prepared,
       })
 
+      if (previousReview) {
+        const nextReview = this.getReview({ ...input, revision: createdRevision })
+        if (!nextReview) throw new Error('Failed to load revised proposal annotations.')
+        migrateReviewAnnotations(this.storage, previousReview, nextReview, input.annotationEdit, input.approvedHunks)
+      }
+
       return 'ok'
     })
 
@@ -512,6 +541,13 @@ export class ProposalService {
         ok: false,
         kind: 'invalid_input',
         message: `Cannot revise proposal ${input.proposalId} while current revision is in state '${blockedState}'.`,
+      }
+    }
+    if (txResult === 'annotation_conflict') {
+      return {
+        ok: false,
+        kind: 'invalid_input',
+        message: '提案或工作区基线已更新。请在最新提案上重试该批注。',
       }
     }
 
@@ -585,7 +621,11 @@ export class ProposalService {
     }
   }
 
-  requestReview(input: ProjectBinding & { readonly proposalId: string; readonly revision?: number }):
+  requestReview(input: ProjectBinding & {
+    readonly proposalId: string
+    readonly revision?: number
+    readonly reviewSessionId?: string
+  }):
     | { readonly ok: true; readonly review: ReviewView }
     | { readonly ok: false; readonly kind: 'not_found' | 'invalid_state'; readonly message: string } {
     const { projectId, worktreeId } = resolveBindingIds(input)
@@ -617,6 +657,13 @@ export class ProposalService {
         this.storage
           .stmt(`UPDATE revisions SET state = 'pending_review', updated_at = ? WHERE revision_id = ?`)
           .run(now, rev.revision_id)
+        if (input.reviewSessionId && targetRevision === proposal.current_revision) {
+          this.storage.stmt(
+            `INSERT INTO proposal_review_sessions (project_id, worktree_id, proposal_id, session_id)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(project_id, worktree_id, proposal_id) DO UPDATE SET session_id = excluded.session_id`,
+          ).run(projectId, worktreeId, input.proposalId, input.reviewSessionId)
+        }
       }
       return 'ok'
     })
@@ -635,6 +682,52 @@ export class ProposalService {
       revision: targetRevision,
     })
     return { ok: true, review: review! }
+  }
+
+  countPendingReviewsForSession(sessionId: string): number {
+    const row = this.storage.stmt(
+      `SELECT COUNT(*) AS count
+       FROM proposal_review_sessions s
+       JOIN proposals p USING (project_id, worktree_id, proposal_id)
+       JOIN revisions r USING (project_id, worktree_id, proposal_id)
+       WHERE s.session_id = ? AND r.revision = p.current_revision AND r.state = 'pending_review'`,
+    ).get(sessionId) as { count: number }
+    return row.count
+  }
+
+  getReviewChangeToken(input: ProjectBinding & {
+    readonly proposalId?: string
+    readonly revision?: number
+  }): string {
+    const { projectId, worktreeId } = resolveBindingIds(input)
+    const proposalId = input.proposalId ?? null
+    const revision = input.revision ?? null
+    const proposals = this.storage.stmt(
+      `SELECT p.proposal_id, p.title, p.current_revision, p.created_at, p.updated_at,
+              r.revision_id, r.state, r.review_digest, r.updated_at AS revision_updated_at
+       FROM proposals p
+       JOIN revisions r
+         ON r.project_id = p.project_id AND r.worktree_id = p.worktree_id
+        AND r.proposal_id = p.proposal_id AND r.revision = p.current_revision
+       WHERE p.project_id = ? AND p.worktree_id = ?
+       ORDER BY p.proposal_id`,
+    ).all(projectId, worktreeId)
+    const requestedRevisions = revision === null ? [] : this.storage.stmt(
+      `SELECT revision_id, state, review_digest, updated_at
+       FROM revisions
+       WHERE project_id = ? AND worktree_id = ? AND revision = ?
+         AND (? IS NULL OR proposal_id = ?)
+       ORDER BY proposal_id`,
+    ).all(projectId, worktreeId, revision, proposalId, proposalId)
+    const annotations = this.storage.stmt(
+      `SELECT a.annotation_id, a.revision, a.status, a.updated_at, a.comment, i.kind, i.phase, i.error
+       FROM review_annotations a
+       JOIN proposals p USING (project_id, worktree_id, proposal_id)
+       LEFT JOIN review_inline_anchors i USING (annotation_id)
+       WHERE a.project_id = ? AND a.worktree_id = ? AND a.revision = COALESCE(?, p.current_revision)
+       ORDER BY a.rowid`,
+    ).all(projectId, worktreeId, revision)
+    return sha256Hex(JSON.stringify({ projectId, worktreeId, proposalId, revision, proposals, requestedRevisions, annotations }))
   }
 
   getReview(input: ProjectBinding & { readonly proposalId: string; readonly revision?: number }): ReviewView | null {

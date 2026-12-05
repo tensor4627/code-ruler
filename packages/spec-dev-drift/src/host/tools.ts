@@ -1,8 +1,11 @@
+import { UsageAnalyticsService } from '../analytics/usage.ts'
 import { evaluateCaseReadiness, evaluateHotfixAudit, type AuthorizationEvidence, type HotfixChangeRecord } from '../audit/engine.ts'
 import { CaseService } from '../cases/service.ts'
+import { HunkReviewService, annotationReference } from '../proposals/hunk-review.ts'
 import { ProposalService } from '../proposals/service.ts'
 import type { StateDatabase } from '../storage/db.ts'
 import { resolveHostService, type DshAgentLike, type DshPluginContext, type DshToolDefinition } from './dsh-types.ts'
+import { getReviewFocus } from './review-focus.ts'
 
 function resolveBindingFromExec(ctx: DshPluginContext, agentRaw: unknown): { projectRoot: string; worktreeRoot: string } {
   const agent = agentRaw as DshAgentLike | undefined
@@ -18,6 +21,15 @@ function renderJsonText(_args: unknown, value: unknown): Array<{ readonly type: 
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
 
+function resolveReviewSessionId(db: StateDatabase, agentRaw: unknown): string | undefined {
+  const session = (agentRaw as DshAgentLike | undefined)?.session
+  if (!session?.id) return undefined
+  const parentId = session.header?.parentSession
+  const analytics = new UsageAnalyticsService(db)
+  return analytics.getLineage(session.id)?.rootSessionId ??
+    (parentId ? analytics.getLineage(parentId)?.rootSessionId ?? parentId : session.id)
+}
+
 /**
  * Register non-authorizing agent tools.
  * IMPORTANT: `decide` and `applyApproved` are NEVER exposed as model tools.
@@ -27,6 +39,44 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
   if (!tools) return () => {}
 
   const defs: DshToolDefinition[] = [
+    {
+      name: 'sdd_review_markers',
+      description: 'Resolve numbered CodeRuler review highlights referred to by the user in chat. Read the active proposal in this session and return only the requested anchors and excerpts.',
+      parameters: {
+        type: 'object',
+        properties: {
+          proposalId: { type: 'string', description: 'Optional proposal ID. Defaults to this session’s currently viewed proposal.' },
+          numbers: { type: 'array', items: { type: 'integer' }, description: 'Numbered marks as displayed in the proposal, up to 40.' },
+        },
+        required: ['numbers'],
+        additionalProperties: false,
+      },
+      output: { schema: { type: 'object' }, render: renderJsonText },
+      isConcurrencySafe: () => true,
+      async execute(rawArgs, exec) {
+        const { proposalId, numbers } = (rawArgs ?? {}) as { proposalId?: string; numbers?: number[] }
+        const db = getStorage()
+        const binding = resolveBindingFromExec(ctx, exec.agent)
+        const reviews = new HunkReviewService(db)
+        const proposals = reviews.listWorkspaceProposals(binding).filter(({ state }) => state === 'draft' || state === 'pending_review')
+        const active = proposalId || getReviewFocus(resolveReviewSessionId(db, exec.agent))
+        const proposal = active ? proposals.find((item) => item.proposalId === active) : proposals.length === 1 ? proposals[0] : undefined
+        if (!proposal) return { markers: [], proposals: proposals.map(({ proposalId, title }) => ({ proposalId, title })) }
+        const wanted = new Set(Array.isArray(numbers) ? numbers.slice(0, 40) : [])
+        const annotations = reviews.listAnnotations(binding, proposal.proposalId, proposal.currentRevision)
+          .filter(({ status }) => status === 'open' || status === 'queued' || status === 'processing')
+        return {
+          proposalId: proposal.proposalId,
+          revision: proposal.currentRevision,
+          markers: annotations.flatMap((item, index) => wanted.has(index + 1) ? [{
+            number: index + 1,
+            reference: annotationReference(item),
+            quote: item.quote?.slice(0, 1600),
+            ...(item.unmatched ? { unmatched: true } : {}),
+          }] : []),
+        }
+      },
+    },
     {
       name: 'sdd_status',
       description: 'Read current spec-dev-drift proposal and case summary for the bound workspace.',
@@ -169,7 +219,13 @@ export function registerSddTools(ctx: DshPluginContext, getStorage: () => StateD
       async execute(rawArgs, exec) {
         const args = rawArgs as { proposalId: string; revision?: number }
         const binding = resolveBindingFromExec(ctx, exec.agent)
-        return new ProposalService(getStorage()).requestReview({ ...binding, ...args })
+        const db = getStorage()
+        return new ProposalService(db).requestReview({
+          ...binding,
+          proposalId: args.proposalId,
+          revision: args.revision,
+          reviewSessionId: resolveReviewSessionId(db, exec.agent),
+        })
       },
     },
     {

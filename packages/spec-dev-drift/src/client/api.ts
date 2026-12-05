@@ -1,4 +1,4 @@
-import type { ClientContext, ClientConversationService } from './runtime.ts'
+import type { ClientContext, ClientConversationService, ClientSessionsService } from './runtime.ts'
 
 export interface ModelOverrideDto {
   readonly mode: 'inherit' | 'explicit'
@@ -154,6 +154,8 @@ export interface ReviewFileDto {
   readonly afterExists: boolean
   readonly beforeSha: string | null
   readonly afterSha: string | null
+  readonly beforeText?: string | null
+  readonly afterText?: string | null
   readonly diffPatch: string
   readonly hunks: readonly DiffHunkDto[]
 }
@@ -193,11 +195,29 @@ export interface ReviewAnnotationDto {
   readonly hunkIndex: number | null
   readonly lineSide: 'old' | 'new' | 'context' | null
   readonly lineNumber: number | null
+  readonly endLineNumber?: number | null
+  readonly startOffset?: number | null
+  readonly endOffset?: number | null
+  readonly focusLineNumber?: number | null
+  readonly focusEndLineNumber?: number | null
   readonly quote: string | null
   readonly comment: string
-  readonly status: 'open' | 'submitted' | 'resolved'
+  readonly kind?: 'mark' | 'note' | 'question'
+  readonly status: 'open' | 'submitted' | 'resolved' | 'queued' | 'processing'
+  readonly colorIndex?: number
+  readonly error?: string | null
+  readonly unmatched?: boolean
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+export interface ReviewReplacementDto {
+  readonly annotationId: string
+  readonly filePath: string
+  readonly startOffset: number
+  readonly endOffset: number
+  readonly text: string
+  readonly previousRevision: number
 }
 
 export interface WorkspaceProposalSummaryDto {
@@ -215,11 +235,18 @@ export interface WorkspaceProposalSummaryDto {
 }
 
 export interface ReviewsResponseDto {
+  readonly changeToken?: string
   readonly projectRoot: string | null
   readonly knownProjects: readonly KnownProjectDto[]
   readonly proposals: readonly WorkspaceProposalSummaryDto[]
   readonly activeReview: ReviewViewDto | null
   readonly annotations: readonly ReviewAnnotationDto[]
+  readonly lastAnnotationEdit?: ReviewReplacementDto | null
+}
+
+interface ReviewsUnchangedDto {
+  readonly changeToken: string
+  readonly unchanged: true
 }
 
 export type ArchiveCategoryDto = 'software_spec' | 'dev_spec' | 'precedent_doc' | 'governance_doc'
@@ -358,23 +385,31 @@ export function clearUsageAnalytics(): Promise<{ ok: boolean; deletedCount: numb
   return apiFetch('code-ruler/analytics/clear', { method: 'POST', body: '{}' })
 }
 
+export function fetchPendingReviews(sessionId: string, signal: AbortSignal): Promise<{ readonly count: number }> {
+  const params = new URLSearchParams({ sessionId })
+  return apiFetch(`code-ruler/reviews/pending?${params.toString()}`, { signal })
+}
+
 export function fetchReviews(args: {
   sessionId?: string
   projectRoot?: string
   proposalId?: string
   revision?: number
-}): Promise<ReviewsResponseDto> {
+  since?: string
+  signal?: AbortSignal
+}): Promise<ReviewsResponseDto | ReviewsUnchangedDto> {
   const params = new URLSearchParams()
   if (args.sessionId) params.set('sessionId', args.sessionId)
   if (args.projectRoot) params.set('projectRoot', args.projectRoot)
   if (args.proposalId) params.set('proposalId', args.proposalId)
   if (args.revision !== undefined) params.set('revision', String(args.revision))
+  if (args.since) params.set('since', args.since)
   const qs = params.toString()
-  return apiFetch<ReviewsResponseDto>(`code-ruler/reviews${qs ? `?${qs}` : ''}`)
+  return apiFetch(`code-ruler/reviews${qs ? `?${qs}` : ''}`, { signal: args.signal })
 }
 
-export function postReviewAnnotate(payload: Record<string, unknown>): Promise<any> {
-  return apiFetch('code-ruler/reviews/annotate', {
+export function postReviewAnnotate<T>(payload: Record<string, unknown>): Promise<T> {
+  return apiFetch<T>('code-ruler/reviews/annotate', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -474,8 +509,20 @@ export function getSharedStateSnapshot(): {
 export function resolveClientSessionCwd(ctx: ClientContext, sessionId?: string): string | undefined {
   if (!sessionId) return undefined
   try {
-    const cwd = ctx.sessions?.binding?.(sessionId)?.session?.header?.cwd
+    const sessions = ctx.sessions ?? ctx.get?.<ClientSessionsService>('sessions')
+    const cwd = sessions?.binding?.(sessionId)?.session?.header?.cwd ?? sessions?.list?.getSnapshot().byId[sessionId]?.cwd
     return typeof cwd === 'string' && cwd.trim().length > 0 ? cwd.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function resolveClientSelectedSessionId(ctx: ClientContext): string | undefined {
+  try {
+    const workspace = ctx.get?.<{
+      readonly selection?: { getSnapshot(): { readonly sessionId?: string } }
+    }>('uiWorkspace')
+    return workspace?.selection?.getSnapshot().sessionId
   } catch {
     return undefined
   }

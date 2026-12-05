@@ -62,6 +62,7 @@ test('host exports match cordis.patch.yml, registers /sdd + skills + non-authori
     assert.ok(registeredSkillProvider)
     const toolNames = registeredTools.map((t) => t.name)
     assert.deepEqual(toolNames, [
+      'sdd_review_markers',
       'sdd_status',
       'sdd_propose',
       'sdd_request_review',
@@ -137,7 +138,11 @@ test('host exports match cordis.patch.yml, registers /sdd + skills + non-authori
 
 test('apply(ctx) never touches uninjected Cordis service getters directly and resolves via ctx.get/ctx.inject', async () => {
   const prevDiag = process.env.SDD_M0_DIAGNOSTICS
+  const prevDataDir = process.env.SDD_DATA_DIR
+  const tempData = mkdtempSync(join(tmpdir(), 'sdd-host-strict-'))
   delete process.env.SDD_M0_DIAGNOSTICS
+  process.env.SDD_DATA_DIR = tempData
+  let dispose: (() => void) | undefined
 
   try {
     const commandsRegistered: DshCommandDefinition[] = []
@@ -145,6 +150,9 @@ test('apply(ctx) never touches uninjected Cordis service getters directly and re
     let skillProviderRegistered: DshSkillProvider | null = null
 
     const strictCtx = {
+      effect(register: () => () => void) {
+        dispose = register()
+      },
       commands: {
         register(def: DshCommandDefinition) {
           commandsRegistered.push(def)
@@ -199,7 +207,7 @@ test('apply(ctx) never touches uninjected Cordis service getters directly and re
       ['sdd'],
     )
     assert.ok(skillProviderRegistered)
-    assert.equal(toolsRegistered.length, 6)
+    assert.equal(toolsRegistered.length, 7)
 
     // Calling /sdd review approve without userQuestions fails closed without throwing uninjected getter error
     const sddCmd = commandsRegistered[0]
@@ -213,7 +221,11 @@ test('apply(ctx) never touches uninjected Cordis service getters directly and re
     assert.equal(res.kind, 'error')
     assert.ok(res.text?.includes('NO_PROVIDER'))
   } finally {
+    dispose?.()
     if (prevDiag === undefined) delete process.env.SDD_M0_DIAGNOSTICS
     else process.env.SDD_M0_DIAGNOSTICS = prevDiag
+    if (prevDataDir === undefined) delete process.env.SDD_DATA_DIR
+    else process.env.SDD_DATA_DIR = prevDataDir
+    rmSync(tempData, { recursive: true, force: true })
   }
 })

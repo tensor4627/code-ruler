@@ -1,12 +1,12 @@
 # CodeRuler (Spec / Dev / Drift) · DeepSeek Harness 插件仓库
 
-本仓库包含 DeepSeek Harness 通用治理插件 **CodeRuler (`spec-dev-drift` `0.2.2`)**，兼容 **DeepSeek Harness `>=0.2.2-rc.3 <1.0.0`**（Web、macOS Desktop 与 Windows Desktop）。
+本仓库包含 DeepSeek Harness 通用治理插件 **CodeRuler (`spec-dev-drift` `0.2.11`)**，兼容 **DeepSeek Harness `>=0.2.2-rc.3 <1.0.0`**（Web、macOS Desktop 与 Windows Desktop）。
 
 ## 目录结构
 
 - `packages/m0-probe/`：原样保留 `starter/` 起步包源码、manifest、patch 与离线单测，用于 M0-1 基准探针验证。
 - `packages/spec-dev-drift/`：正式插件实现（TypeScript ESM + 原生 DSH 前端插件，零运行时外部依赖，内置 `node:sqlite` 持久化），详见 [插件说明](packages/spec-dev-drift/README.md)。
-- `docs/`：开发计划评审文档与 M0 宿主实测回执（`docs/m0/receipts/`、`docs/m0/STATUS.md`）。
+- `docs/`：开发计划评审、M0 宿主实测回执、[审阅界面需求](docs/review-requirements.md)和[审阅验收](docs/review-acceptance.md)。
 - `tools/`：环境初始化（`env.sh` / `env.ps1`）、前端客户端打包（`build-client.mjs`）、发布打包（`pack-release.mjs`）、隐私清洁扫描（`hygiene-check.mjs`）及回执汇总工具。
 - `handoff/`（已 gitignore）：上游设计交接资料与源码对照目录。
 - `.tools/`（已 gitignore）：便携版 Node 24 工具链（含 `pnpm`）。

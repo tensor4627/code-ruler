@@ -4,6 +4,7 @@ import {
   getSharedStateSnapshot,
   mutateSharedState,
   refreshSharedState,
+  resolveClientSelectedSessionId,
   subscribeSharedState,
   type AnalyticsSummaryDto,
   type CatalogModelDto,
@@ -93,20 +94,17 @@ function ModelOverrideSelector(props: {
 
   return h(
     'div',
-    { className: 'cr-field-row', style: { flexDirection: 'column', alignItems: 'stretch', gap: '6px' } },
+    { className: 'cr-model-field' },
     h(
-      'div',
-      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
-      h(
-        'div',
-        null,
-        h('div', { style: { fontWeight: 600, fontSize: '12px' } }, label),
-        h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, hint),
-      ),
+      'label',
+      { className: 'cr-model-control' },
+      h('strong', null, label),
+      h('span', { className: 'cr-muted' }, hint),
       h(
         'select',
         {
           className: 'cr-select',
+          'aria-label': label,
           disabled: Boolean(disabled),
           value: value.mode,
           onChange: (e: any) => {
@@ -129,60 +127,76 @@ function ModelOverrideSelector(props: {
     value.mode === 'explicit' &&
       h(
         'div',
-        { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
+        { className: 'cr-model-details' },
         h(
-          'select',
-          {
-            className: 'cr-select',
-            disabled: Boolean(disabled),
-            value: value.provider ?? '',
-            onChange: (e: any) => {
-              const provider = providers.find((item) => item.id === e.target.value)
-              selectModel(provider, provider?.models[0])
-            },
-          },
-          !selectedProvider && h(
-            'option',
-            { value: value.provider ?? '', disabled: true },
-            value.provider ? `${value.provider}（不可用）` : '选择提供方',
-          ),
-          providers.map((p) =>
-            h('option', { key: p.id, value: p.id }, `${p.name} (${p.models.length})`),
-          ),
-        ),
-        h(
-          'select',
-          {
-            className: 'cr-select',
-            disabled: Boolean(disabled) || models.length === 0,
-            value: value.model ?? '',
-            onChange: (e: any) => selectModel(selectedProvider, models.find((item) => item.id === e.target.value)),
-          },
-          !selectedModel && h(
-            'option',
-            { value: value.model ?? '', disabled: true },
-            value.model ? `${value.model}（不可用）` : '选择模型',
-          ),
-          models.map((m) => h('option', { key: m.id, value: m.id }, m.name || m.id)),
-        ),
-        efforts.length > 0 &&
+          'label',
+          { className: 'cr-model-control' },
+          h('span', { className: 'cr-muted' }, '提供方'),
           h(
             'select',
             {
               className: 'cr-select',
-              style: { gridColumn: '1 / -1' },
+              title: selectedProvider?.name ?? value.provider,
               disabled: Boolean(disabled),
-              value: value.reasoningEffort ?? selectedModel?.defaultEffort ?? '',
-              onChange: (e: any) =>
-                onChange({
-                  mode: 'explicit',
-                  provider: value.provider ?? selectedProvider?.id,
-                  model: value.model ?? selectedModel?.id,
-                  ...(e.target.value ? { reasoningEffort: e.target.value } : {}),
-                }),
+              value: value.provider ?? '',
+              onChange: (e: any) => {
+                const provider = providers.find((item) => item.id === e.target.value)
+                selectModel(provider, provider?.models[0])
+              },
             },
-            h('option', { value: '' }, '默认推理强度'),
-            efforts.map((eff) => h('option', { key: eff, value: eff }, `Reasoning Effort: ${eff}`)),
+            !selectedProvider && h(
+              'option',
+              { value: value.provider ?? '', disabled: true },
+              value.provider ? `${value.provider}（不可用）` : '选择提供方',
+            ),
+            providers.map((p) =>
+              h('option', { key: p.id, value: p.id }, `${p.name} (${p.models.length})`),
+            ),
+          ),
+        ),
+        h(
+          'label',
+          { className: 'cr-model-control' },
+          h('span', { className: 'cr-muted' }, '模型'),
+          h(
+            'select',
+            {
+              className: 'cr-select',
+              title: selectedModel?.name || value.model,
+              disabled: Boolean(disabled) || models.length === 0,
+              value: value.model ?? '',
+              onChange: (e: any) => selectModel(selectedProvider, models.find((item) => item.id === e.target.value)),
+            },
+            !selectedModel && h(
+              'option',
+              { value: value.model ?? '', disabled: true },
+              value.model ? `${value.model}（不可用）` : '选择模型',
+            ),
+            models.map((m) => h('option', { key: m.id, value: m.id }, m.name || m.id)),
+          ),
+        ),
+        efforts.length > 0 &&
+          h(
+            'label',
+            { className: 'cr-model-control cr-model-effort' },
+            h('span', { className: 'cr-muted' }, '推理档位'),
+            h(
+              'select',
+              {
+                className: 'cr-select',
+                disabled: Boolean(disabled),
+                value: value.reasoningEffort ?? selectedModel?.defaultEffort ?? '',
+                onChange: (e: any) =>
+                  onChange({
+                    mode: 'explicit',
+                    provider: value.provider ?? selectedProvider?.id,
+                    model: value.model ?? selectedModel?.id,
+                    ...(e.target.value ? { reasoningEffort: e.target.value } : {}),
+                  }),
+              },
+              h('option', { value: '' }, '默认'),
+              efforts.map((eff) => h('option', { key: eff, value: eff }, eff)),
+            ),
           ),
       ),
   )
@@ -316,7 +330,7 @@ function RoleConfigSection(props: {
           ),
           h(
             'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            { className: 'cr-audit-triggers' },
             AUDIT_TRIGGERS.map((item) =>
               h(
                 'label',
@@ -338,12 +352,12 @@ function RoleConfigSection(props: {
     ),
     h(
       'div',
-      { className: 'cr-grid-3' },
+      { className: 'cr-role-grid' },
       ROLE_META.map((role) => {
         const cfg = roles[role.id]
         return h(
           'div',
-          { key: role.id, className: 'cr-card', style: { marginBottom: 0 } },
+          { key: role.id, className: 'cr-card' },
           h(
             'div',
             { className: 'cr-card-title' },
@@ -768,6 +782,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
   }
 
   const ctx = props.ctx
+  const reviewBindingSessionId = ctx && activeTab === 'reviews' ? resolveClientSelectedSessionId(ctx) : undefined
   const visiblePages = ctx ? CONTROL_PAGES : CONTROL_PAGES.slice(0, 2)
   const showEmbeddedView = !!(snap.state && ctx && (activeTab === 'reviews' || activeTab === 'archives'))
 
@@ -782,7 +797,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         { className: 'cr-title-group' },
         h(CodeRulerSidebarIcon, { size: 22 }),
         h('h1', { className: 'cr-title' }, 'CodeRuler 角色协作与治理中心'),
-        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.2'}`),
+        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.11'}`),
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
@@ -823,9 +838,8 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
                 activeTab === 'reviews'
                   ? h(CodeRulerReviewView, {
                       ctx,
-                      openView: (view: string) => {
-                        if (view === 'code-ruler-archives') setActiveTab('archives')
-                      },
+                      key: reviewBindingSessionId,
+                      bindingSessionId: reviewBindingSessionId,
                     })
                   : h(CodeRulerArchivesView, {
                       ctx,

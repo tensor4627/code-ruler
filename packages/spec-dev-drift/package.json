@@ -1,6 +1,6 @@
 {
   "name": "spec-dev-drift",
-  "version": "0.2.2",
+  "version": "0.2.11",
   "private": true,
   "description": "CodeRuler: Spec / Dev / Drift governance, native control center, Word-style proposal review, traceable archives, and role token analytics for DeepSeek Harness",
   "license": "UNLICENSED",
@@ -42,6 +42,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "marked": "16.4.2",
     "typescript": "^5.8.2"
   }
 }

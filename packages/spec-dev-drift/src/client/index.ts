@@ -1,12 +1,13 @@
-import { CodeRulerArchivesView } from './archives-view.ts'
 import { CodeRulerComposerToggle } from './composer-toggle.ts'
 import {
   CodeRulerBundleConfig,
   CodeRulerMainPage,
   CodeRulerSidebarIcon,
 } from './control-center.ts'
-import { CodeRulerReviewView } from './review-view.ts'
+import { REVIEW_ANNOTATION_CSS } from './review-annotation-styles.ts'
+import { REVIEW_QUESTION_CSS } from './review-question-pane.ts'
 import type { ClientContext } from './runtime.ts'
+import { CodeRulerArchivesSessionView, CodeRulerComposerDisclosure, CodeRulerReviewSessionView } from './session-layout.ts'
 import { CODE_RULER_CSS } from './styles.ts'
 
 export const name = 'spec-dev-drift-client'
@@ -14,12 +15,13 @@ export const inject = ['slots'] as const
 
 const STYLE_ATTR = 'data-plugin-css'
 const STYLE_ID = 'spec-dev-drift/client.css'
+const stylesheet = CODE_RULER_CSS + REVIEW_ANNOTATION_CSS + REVIEW_QUESTION_CSS
 
 function injectStylesheet(): () => void {
   if (typeof document === 'undefined') return () => {}
   const existing = document.querySelector(`style[${STYLE_ATTR}="${STYLE_ID}"]`)
   if (existing) {
-    existing.textContent = CODE_RULER_CSS
+    existing.textContent = stylesheet
     return () => {
       existing.remove()
     }
@@ -27,7 +29,7 @@ function injectStylesheet(): () => void {
   const style = document.createElement('style')
   style.setAttribute('data-plugin', 'spec-dev-drift')
   style.setAttribute(STYLE_ATTR, STYLE_ID)
-  style.textContent = CODE_RULER_CSS
+  style.textContent = stylesheet
   document.head.appendChild(style)
   return () => {
     style.remove()
@@ -45,8 +47,18 @@ export function apply(ctx: ClientContext): void {
           name: 'conversation.input.left',
           id: 'code-ruler-toggle',
           order: 100,
+          inject: (sessionId: string) => ({ sessionId }),
         },
         CodeRulerComposerToggle,
+      ),
+    ),
+  )
+
+  disposers.push(
+    ctx.slots.inject('conversation.input.dock', () =>
+      ctx.slots.register(
+        { name: 'conversation.input.dock', id: 'code-ruler-composer-disclosure', order: 100 },
+        CodeRulerComposerDisclosure,
       ),
     ),
   )
@@ -104,7 +116,7 @@ export function apply(ctx: ClientContext): void {
           label: () => '审阅',
           inject: (sessionId: string) => ({ ctx, sessionId }),
         },
-        CodeRulerReviewView,
+        CodeRulerReviewSessionView,
       ),
     ),
   )
@@ -120,7 +132,7 @@ export function apply(ctx: ClientContext): void {
           label: () => '档案',
           inject: (sessionId: string) => ({ ctx, sessionId }),
         },
-        CodeRulerArchivesView,
+        CodeRulerArchivesSessionView,
       ),
     ),
   )
