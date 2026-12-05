@@ -1,6 +1,6 @@
 # CodeRuler (Spec / Dev / Drift) · DeepSeek Harness 插件仓库
 
-本仓库包含 DeepSeek Harness 通用治理插件 **CodeRuler (`spec-dev-drift` `0.2.0`)**，兼容 **DeepSeek Harness `>=0.2.2-rc.3 <1.0.0`**（Web、macOS Desktop 与 Windows Desktop）。
+本仓库包含 DeepSeek Harness 通用治理插件 **CodeRuler (`spec-dev-drift` `0.2.1`)**，兼容 **DeepSeek Harness `>=0.2.2-rc.3 <1.0.0`**（Web、macOS Desktop 与 Windows Desktop）。
 
 ## 目录结构
 

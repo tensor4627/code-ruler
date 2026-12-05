@@ -729,9 +729,18 @@ function TokenAnalyticsSection() {
   )
 }
 
+const CONTROL_PAGES = [
+  { value: 'config', label: '角色与模型配置' },
+  { value: 'analytics', label: 'Token 消耗分析' },
+  { value: 'reviews', label: '提案审阅' },
+  { value: 'archives', label: '规范档案' },
+] as const
+
+type ControlPage = (typeof CONTROL_PAGES)[number]['value']
+
 export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
   const [snap, setSnap] = React.useState(getSharedStateSnapshot)
-  const [activeTab, setActiveTab] = React.useState<'config' | 'analytics' | 'reviews' | 'archives'>('config')
+  const [activeTab, setActiveTab] = React.useState<ControlPage>('config')
   const [saving, setSaving] = React.useState(false)
   const [saveNotice, setSaveNotice] = React.useState<{ readonly text: string; readonly isError: boolean } | null>(null)
 
@@ -759,6 +768,10 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
     }
   }
 
+  const ctx = props.ctx
+  const visiblePages = ctx ? CONTROL_PAGES : CONTROL_PAGES.slice(0, 2)
+  const showEmbeddedView = !!(snap.state && ctx && (activeTab === 'reviews' || activeTab === 'archives'))
+
   return h(
     'div',
     { className: 'cr-page' },
@@ -770,83 +783,59 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         { className: 'cr-title-group' },
         h(CodeRulerSidebarIcon, { size: 22 }),
         h('h1', { className: 'cr-title' }, 'CodeRuler 角色协作与治理中心'),
-        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.0'}`),
+        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.1'}`),
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
-        'div',
-        { className: 'cr-tabs' },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: `cr-tab${activeTab === 'config' ? ' is-active' : ''}`,
-            onClick: () => setActiveTab('config'),
+        'select',
+        {
+          className: 'cr-select cr-page-select',
+          'aria-label': 'CodeRuler 页面',
+          value: activeTab,
+          onChange: (event: { currentTarget: HTMLSelectElement }) => {
+            const selected = visiblePages.find(({ value }) => value === event.currentTarget.value)
+            if (selected) setActiveTab(selected.value)
           },
-          '角色与模型配置',
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: `cr-tab${activeTab === 'analytics' ? ' is-active' : ''}`,
-            onClick: () => setActiveTab('analytics'),
-          },
-          'Token 消耗分析',
-        ),
-        props?.ctx &&
-          h(
-            'button',
-            {
-              type: 'button',
-              className: `cr-tab${activeTab === 'reviews' ? ' is-active' : ''}`,
-              onClick: () => setActiveTab('reviews'),
-            },
-            '提案审阅',
-          ),
-        props?.ctx &&
-          h(
-            'button',
-            {
-              type: 'button',
-              className: `cr-tab${activeTab === 'archives' ? ' is-active' : ''}`,
-              onClick: () => setActiveTab('archives'),
-            },
-            '规范档案',
-          ),
+        },
+        visiblePages.map(({ value, label }) => h('option', { key: value, value }, label)),
       ),
     ),
-    snap.error &&
-      h('div', { className: 'cr-card', style: { borderColor: '#dc2626', color: '#dc2626' } }, `连接服务异常：${snap.error}`),
-    !snap.state
-      ? h('div', { className: 'cr-card cr-muted' }, snap.loading ? '正在加载 CodeRuler 配置...' : '未能加载配置。')
-      : activeTab === 'config'
-        ? h(RoleConfigSection, { state: snap.state, saving, onSave: handleSave })
-        : activeTab === 'analytics'
-          ? h(TokenAnalyticsSection, null)
-          : activeTab === 'reviews' && props?.ctx
-            ? h(
+    h(
+      'div',
+      {
+        key: activeTab,
+        className: showEmbeddedView ? 'cr-page-content cr-page-content-embedded' : 'cr-page-content',
+        role: 'region',
+        'aria-label': 'CodeRuler 页面内容',
+        tabIndex: 0,
+      },
+      snap.error &&
+        h('div', { className: 'cr-card', style: { borderColor: '#dc2626', color: '#dc2626' } }, `连接服务异常：${snap.error}`),
+      !snap.state
+        ? h('div', { className: 'cr-card cr-muted' }, snap.loading ? '正在加载 CodeRuler 配置...' : '未能加载配置。')
+        : activeTab === 'config'
+          ? h(RoleConfigSection, { state: snap.state, saving, onSave: handleSave })
+          : activeTab === 'analytics'
+            ? h(TokenAnalyticsSection, null)
+            : ctx &&
+              h(
                 'div',
-                { className: 'cr-card', style: { padding: 0, height: '74vh', overflow: 'hidden' } },
-                h(CodeRulerReviewView, {
-                  ctx: props.ctx,
-                  openView: (view: string) => {
-                    if (view === 'code-ruler-archives') setActiveTab('archives')
-                  },
-                }),
-              )
-            : props?.ctx
-              ? h(
-                  'div',
-                  { className: 'cr-card', style: { padding: 0, height: '74vh', overflow: 'hidden' } },
-                  h(CodeRulerArchivesView, {
-                    ctx: props.ctx,
-                    openView: (view: string) => {
-                      if (view === 'code-ruler-review') setActiveTab('reviews')
-                    },
-                  }),
-                )
-              : null,
+                { className: 'cr-card cr-page-panel' },
+                activeTab === 'reviews'
+                  ? h(CodeRulerReviewView, {
+                      ctx,
+                      openView: (view: string) => {
+                        if (view === 'code-ruler-archives') setActiveTab('archives')
+                      },
+                    })
+                  : h(CodeRulerArchivesView, {
+                      ctx,
+                      openView: (view: string) => {
+                        if (view === 'code-ruler-review') setActiveTab('reviews')
+                      },
+                    }),
+              ),
+    ),
   )
 }
 

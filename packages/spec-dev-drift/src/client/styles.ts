@@ -22,7 +22,13 @@ export const CODE_RULER_CSS = `
   }
 }
 .cr-page {
-  padding: 20px 24px 36px;
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px clamp(12px, 3vw, 24px) 20px;
   max-width: 1120px;
   margin: 0 auto;
   color: var(--dsw-alias-text-primary, #1f2328);
@@ -37,6 +43,7 @@ export const CODE_RULER_CSS = `
 }
 .cr-header {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -47,6 +54,8 @@ export const CODE_RULER_CSS = `
 }
 .cr-title-group {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 10px;
 }
@@ -54,6 +63,31 @@ export const CODE_RULER_CSS = `
   margin: 0;
   font-size: 18px;
   font-weight: 600;
+}
+.cr-page-select {
+  max-width: 100%;
+}
+.cr-page-content {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.cr-page-content:focus-visible {
+  outline: 2px solid var(--cr-accent);
+  outline-offset: -2px;
+}
+.cr-page-content-embedded {
+  display: flex;
+  flex-direction: column;
+}
+.cr-page-content-embedded > .cr-page-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  margin-bottom: 0;
+  padding: 0;
+  overflow: hidden;
 }
 .cr-badge {
   display: inline-flex;
@@ -147,7 +181,7 @@ export const CODE_RULER_CSS = `
 }
 .cr-grid-3 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
   gap: 12px;
 }
 .cr-grid-4 {
