@@ -63,16 +63,17 @@ export function normalizeWorktreeRelativePath(rawPath: string):
   if (!rawPath || typeof rawPath !== 'string') {
     return { ok: false, reason: 'invalid_path', detail: 'Path must be a non-empty string.' }
   }
-  if (CONTROL_CHAR_RE.test(rawPath)) {
+  const nfcPath = rawPath.normalize('NFC')
+  if (CONTROL_CHAR_RE.test(nfcPath)) {
     return { ok: false, reason: 'invalid_path', detail: 'Path contains control or NUL characters.' }
   }
-  if (isAbsolute(rawPath) || /^[a-zA-Z]:/.test(rawPath) || rawPath.startsWith('/') || rawPath.startsWith('\\')) {
+  if (isAbsolute(nfcPath) || /^[a-zA-Z]:/.test(nfcPath) || nfcPath.startsWith('/') || nfcPath.startsWith('\\')) {
     return { ok: false, reason: 'absolute_path', detail: `Absolute path is not allowed: ${rawPath}` }
   }
-  if (rawPath.includes(':')) {
+  if (nfcPath.includes(':')) {
     return { ok: false, reason: 'invalid_path', detail: `Path contains forbidden colon character: ${rawPath}` }
   }
-  const slashNormalized = rawPath.replaceAll('\\', '/')
+  const slashNormalized = nfcPath.replaceAll('\\', '/')
   const parts = slashNormalized.split('/').filter((p) => p.length > 0 && p !== '.')
   if (parts.length === 0) {
     return { ok: false, reason: 'invalid_path', detail: 'Path resolves to worktree root.' }

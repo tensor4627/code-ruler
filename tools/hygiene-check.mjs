@@ -53,6 +53,7 @@ const FORBIDDEN_ARCHIVE_PATTERNS = [
   { code: 'ARCHIVE_SQLITE', regex: /\.(?:sqlite|sqlite-wal|sqlite-shm|db)$/i },
   { code: 'ARCHIVE_BACKUP', regex: /\.bak-/i },
   { code: 'ARCHIVE_ENV_FILE', regex: /(?:^|\/)\.env(?:\.[^/]*)?$/i },
+  { code: 'ARCHIVE_MACOS_JUNK', regex: /(?:^|\/)(?:\.DS_Store|\._[^/]+)$/i },
 ]
 
 export function scanContentForHygiene(relPath, text) {
@@ -103,7 +104,7 @@ function collectFiles(absTarget, repoRoot, out) {
   }
   if (st.isDirectory()) {
     for (const name of readdirSync(absTarget)) {
-      if (name === 'node_modules' || name === '.git') continue
+      if (name === 'node_modules' || name === '.git' || name === '.DS_Store' || name.startsWith('._')) continue
       collectFiles(join(absTarget, name), repoRoot, out)
     }
   }

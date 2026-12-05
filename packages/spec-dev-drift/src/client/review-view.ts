@@ -11,7 +11,7 @@ import {
   type ReviewsResponseDto,
   type ReviewViewDto,
 } from './api.ts'
-import { formatIsoShort, Fragment, h, React, type ClientContext } from './runtime.ts'
+import { formatIsoShort, Fragment, h, isPrimarySubmitShortcut, primaryModifierLabel, React, type ClientContext } from './runtime.ts'
 
 export interface ReviewViewProps {
   readonly ctx: ClientContext
@@ -390,6 +390,14 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
               className: 'cr-textarea',
               value: editingText,
               onChange: (e: any) => setEditingText(e.target.value),
+              onKeyDown: (e: any) => {
+                if (isPrimarySubmitShortcut(e)) {
+                  e.preventDefault()
+                  void handleUpdateAnnotation(ann.annotationId)
+                } else if (e.key === 'Escape') {
+                  setEditingId(null)
+                }
+              },
             }),
             h(
               'div',
@@ -425,9 +433,18 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
         h('div', { className: 'cr-muted', style: { fontFamily: 'monospace', fontSize: '11px', marginBottom: '6px' } }, `引用：${draft.quote}`),
       h('textarea', {
         className: 'cr-textarea',
-        placeholder: '写下要求 Spec 调整的具体说明（如条款措辞、边界条件、字段定义等）...',
+        placeholder: `写下要求 Spec 调整的具体说明（${primaryModifierLabel()}+Enter 提交，Esc 取消）...`,
         value: draftComment,
         onChange: (e: any) => setDraftComment(e.target.value),
+        onKeyDown: (e: any) => {
+          if (isPrimarySubmitShortcut(e)) {
+            e.preventDefault()
+            void handleSaveAnnotation()
+          } else if (e.key === 'Escape') {
+            setDraft(null)
+            setDraftComment('')
+          }
+        },
       }),
       h(
         'div',
@@ -495,7 +512,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                     'button',
                     {
                       type: 'button',
-                      className: 'cr-btn cr-btn-xs',
+                      className: 'cr-btn cr-btn-xs cr-diff-annotate-btn',
                       title: '在此行添加 Word 审阅批注',
                       onClick: () => {
                         setDraft({
@@ -530,7 +547,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
         'div',
         { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
         h('strong', null, 'Word 修订模式 · Spec 提案审阅'),
-        data?.projectRoot && h('span', { className: 'cr-badge', title: data.projectRoot }, data.projectRoot),
+        data?.projectRoot && h('span', { className: 'cr-badge cr-path-badge', title: data.projectRoot }, data.projectRoot),
         data &&
           data.knownProjects.length > 0 &&
           h(
@@ -538,7 +555,10 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
             {
               className: 'cr-select',
               value: overrideProjectRoot || data.projectRoot || '',
-              onChange: (e: any) => setOverrideProjectRoot(e.target.value),
+              onChange: (e: any) => {
+                setSelectedProposalId('')
+                setOverrideProjectRoot(e.target.value)
+              },
             },
             !data.projectRoot && h('option', { value: '' }, '选择绑定工作区...'),
             data.knownProjects.map((p) =>

@@ -51,7 +51,7 @@ export function normalizeCanonicalPath(inputPath: string): string {
       }
     }
   }
-  let forward = canonical.replaceAll('\\', '/')
+  let forward = canonical.normalize('NFC').replaceAll('\\', '/')
   if (forward.length > 1 && !/^[a-zA-Z]:\/$/.test(forward)) {
     forward = forward.replace(/\/+$/, '')
   }

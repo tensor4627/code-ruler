@@ -19,7 +19,7 @@ DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生
 
 ## 兼容环境
 
-- **DeepSeek Harness**：`>=0.2.2-rc.3 <1.0.0`（Web 与 Desktop 桌面端通用单一 `.tgz` 插件包）
+- **DeepSeek Harness**：`>=0.2.2-rc.3 <1.0.0`（Web、macOS Apple Silicon / Intel Desktop 与 Windows Desktop 通用单一 `.tgz` 插件包）
 - **Node.js**：`>=24.9.0`（需内置 `node:sqlite`）
 
 ## 安装方式

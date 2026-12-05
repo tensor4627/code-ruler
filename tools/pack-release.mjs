@@ -6,16 +6,22 @@ import { fileURLToPath } from 'node:url'
 import { runHygieneScan } from './hygiene-check.mjs'
 
 function runNpm(args, cwd) {
+  const env =
+    process.platform === 'darwin'
+      ? { ...process.env, COPYFILE_DISABLE: '1' }
+      : process.env
   if (process.platform === 'win32') {
     const comspec = process.env.ComSpec || 'cmd.exe'
     return execFileSync(comspec, ['/d', '/s', '/c', 'npm.cmd', ...args], {
       cwd,
       encoding: 'utf8',
+      env,
     })
   }
   return execFileSync('npm', args, {
     cwd,
     encoding: 'utf8',
+    env,
   })
 }
 

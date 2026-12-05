@@ -67,3 +67,23 @@ export function formatIsoShort(iso: string | null | undefined): string {
   const pad = (x: number) => String(x).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  const plat = nav.userAgentData?.platform || navigator.platform || navigator.userAgent || ''
+  return /mac|iphone|ipad|ipod/i.test(plat)
+}
+
+export function primaryModifierLabel(): string {
+  return isMacPlatform() ? '⌘' : 'Ctrl'
+}
+
+export function isPrimarySubmitShortcut(e: {
+  readonly key?: string
+  readonly metaKey?: boolean
+  readonly ctrlKey?: boolean
+}): boolean {
+  if (e.key !== 'Enter') return false
+  return isMacPlatform() ? Boolean(e.metaKey) : Boolean(e.ctrlKey || e.metaKey)
+}

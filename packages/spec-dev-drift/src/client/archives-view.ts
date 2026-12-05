@@ -11,7 +11,7 @@ import {
   type ArchivePrecedentDto,
   type ArchivesResponseDto,
 } from './api.ts'
-import { formatIsoShort, Fragment, h, React, type ClientContext } from './runtime.ts'
+import { formatIsoShort, Fragment, h, isPrimarySubmitShortcut, primaryModifierLabel, React, type ClientContext } from './runtime.ts'
 
 export interface ArchivesViewProps {
   readonly ctx: ClientContext
@@ -120,6 +120,18 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   React.useEffect(() => {
     void loadArchives(selection?.kind === 'doc' ? selection.path : undefined)
   }, [activeProjectRoot, sessionId])
+
+  React.useEffect(() => {
+    if (!promptModal && !newDocOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPromptModal(null)
+        setNewDocOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [promptModal, newDocOpen])
 
   const openPromptDialog = (cfg: PromptModalState) => {
     setPromptModal(cfg)
@@ -305,7 +317,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         'div',
         { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
         h('strong', null, '规范与判例档案库 · 全量可溯源非代码文本'),
-        data?.projectRoot && h('span', { className: 'cr-badge', title: data.projectRoot }, data.projectRoot),
+        data?.projectRoot && h('span', { className: 'cr-badge cr-path-badge', title: data.projectRoot }, data.projectRoot),
         data &&
           data.knownProjects.length > 0 &&
           h(
@@ -313,7 +325,11 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             {
               className: 'cr-select',
               value: overrideProjectRoot || data.projectRoot || '',
-              onChange: (e: any) => setOverrideProjectRoot(e.target.value),
+              onChange: (e: any) => {
+                setSelection(null)
+                setHighlightLine(null)
+                setOverrideProjectRoot(e.target.value)
+              },
             },
             !data.projectRoot && h('option', { value: '' }, '选择工作区...'),
             data.knownProjects.map((p) =>
@@ -641,7 +657,11 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                                 paddingLeft: `${(item.level - 1) * 14}px`,
                                 fontWeight: item.level === 1 ? 600 : 400,
                               },
-                              onClick: () => setHighlightLine(item.line),
+                              onClick: () => {
+                                setHighlightLine(item.line)
+                                const el = typeof document !== 'undefined' ? document.getElementById(`cr-doc-line-${item.line}`) : null
+                                el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                              },
                             },
                             h('span', { className: 'cr-muted', style: { fontFamily: 'monospace', marginRight: '8px' } }, `L${item.line}`),
                             item.heading,
@@ -700,7 +720,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                         const highlighted = highlightLine === lineNum
                         return h(
                           'div',
-                          { key: lineNum, className: `cr-doc-line${highlighted ? ' is-highlight' : ''}` },
+                          { key: lineNum, id: `cr-doc-line-${lineNum}`, className: `cr-doc-line${highlighted ? ' is-highlight' : ''}` },
                           h('span', { className: 'cr-diff-ln' }, String(lineNum)),
                           h('span', { style: { paddingLeft: '10px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, lineText || ' '),
                         )
@@ -1050,7 +1070,12 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
     promptModal &&
       h(
         'div',
-        { className: 'cr-modal-backdrop' },
+        {
+          className: 'cr-modal-backdrop',
+          onClick: (e: any) => {
+            if (e.target === e.currentTarget) setPromptModal(null)
+          },
+        },
         h(
           'div',
           { className: 'cr-modal' },
@@ -1058,7 +1083,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             'div',
             { className: 'cr-card-title' },
             h('span', null, promptModal.mode === 'ask' ? `对「${promptModal.targetLabel}」提问` : `要求 Spec 修订「${promptModal.targetLabel}」`),
-            h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setPromptModal(null) }, '关闭'),
+            h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setPromptModal(null) }, '关闭 (Esc)'),
           ),
           h(
             'pre',
@@ -1068,8 +1093,15 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
           h('textarea', {
             className: 'cr-textarea',
             style: { minHeight: '110px', marginBottom: '10px' },
+            placeholder: `输入内容（${primaryModifierLabel()}+Enter 发送，Esc 关闭）...`,
             value: promptText,
             onChange: (e: any) => setPromptText(e.target.value),
+            onKeyDown: (e: any) => {
+              if (isPrimarySubmitShortcut(e)) {
+                e.preventDefault()
+                void handleSendPrompt()
+              }
+            },
           }),
           h(
             'div',
@@ -1092,7 +1124,12 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
     newDocOpen &&
       h(
         'div',
-        { className: 'cr-modal-backdrop' },
+        {
+          className: 'cr-modal-backdrop',
+          onClick: (e: any) => {
+            if (e.target === e.currentTarget) setNewDocOpen(false)
+          },
+        },
         h(
           'div',
           { className: 'cr-modal' },
@@ -1100,7 +1137,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             'div',
             { className: 'cr-card-title' },
             h('span', null, '新建可溯源规范档案'),
-            h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setNewDocOpen(false) }, '关闭'),
+            h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setNewDocOpen(false) }, '关闭 (Esc)'),
           ),
           h(
             'div',

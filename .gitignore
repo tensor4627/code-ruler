@@ -6,3 +6,5 @@ dist/
 *.tgz
 *.sqlite*
 *.zip
+.DS_Store
+._*

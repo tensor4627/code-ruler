@@ -242,7 +242,7 @@ function RoleConfigSection(props: {
           { className: 'cr-switch' },
           h('input', {
             type: 'checkbox',
-            style: { display: 'none' },
+            className: 'cr-switch-input',
             checked: preferences.autoDispatchEnabled,
             disabled: saving,
             onChange: () =>
@@ -270,7 +270,7 @@ function RoleConfigSection(props: {
           { className: 'cr-switch' },
           h('input', {
             type: 'checkbox',
-            style: { display: 'none' },
+            className: 'cr-switch-input',
             checked: preferences.allowRoleSubagents,
             disabled: saving,
             onChange: () =>
@@ -733,21 +733,27 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
   const [snap, setSnap] = React.useState(getSharedStateSnapshot)
   const [activeTab, setActiveTab] = React.useState<'config' | 'analytics' | 'reviews' | 'archives'>('config')
   const [saving, setSaving] = React.useState(false)
-  const [saveNotice, setSaveNotice] = React.useState<string | null>(null)
+  const [saveNotice, setSaveNotice] = React.useState<{ readonly text: string; readonly isError: boolean } | null>(null)
 
   React.useEffect(() => {
     void refreshSharedState()
     return subscribeSharedState(() => setSnap(getSharedStateSnapshot()))
   }, [])
 
+  React.useEffect(() => {
+    if (!saveNotice || saveNotice.isError) return
+    const timer = setTimeout(() => setSaveNotice(null), 3000)
+    return () => clearTimeout(timer)
+  }, [saveNotice])
+
   const handleSave = async (payload: Record<string, unknown>) => {
     setSaving(true)
     setSaveNotice(null)
     try {
       await mutateSharedState(payload)
-      setSaveNotice('设置已保存并生效')
+      setSaveNotice({ text: '设置已保存并生效', isError: false })
     } catch (err) {
-      setSaveNotice(`保存失败：${err instanceof Error ? err.message : String(err)}`)
+      setSaveNotice({ text: `保存失败：${err instanceof Error ? err.message : String(err)}`, isError: true })
     } finally {
       setSaving(false)
     }
@@ -765,7 +771,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         h(CodeRulerSidebarIcon, { size: 22 }),
         h('h1', { className: 'cr-title' }, 'CodeRuler 角色协作与治理中心'),
         h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.0'}`),
-        saveNotice && h('span', { className: 'cr-badge cr-badge-green' }, saveNotice),
+        saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
         'div',

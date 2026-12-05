@@ -325,7 +325,9 @@ export class ArchiveService {
           ent.name === 'node_modules' ||
           ent.name === 'dist' ||
           ent.name === '.lab' ||
-          ent.name === '.tools'
+          ent.name === '.tools' ||
+          ent.name === '.DS_Store' ||
+          ent.name.startsWith('._')
         ) {
           continue
         }
