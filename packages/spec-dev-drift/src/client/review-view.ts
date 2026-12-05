@@ -10,11 +10,12 @@ import {
   type ReviewsResponseDto,
   type ReviewViewDto,
 } from './api.ts'
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, XIcon } from './icons.ts'
 import { isMarkdownReviewPath, MarkdownRevisionPreview } from './markdown-revision-preview.ts'
 import { useReviewAnnotations } from './review-annotations.ts'
 import { ReviewDiscussionDrawer } from './review-question-pane.ts'
-import { createReviewTextIndex, renderReviewSourceText, type ReviewTextMark } from './review-text-anchors.ts'
 import { useReviewReplacementMotion } from './review-replacement-motion.ts'
+import { createReviewTextIndex, renderReviewSourceText, type ReviewTextMark } from './review-text-anchors.ts'
 import { formatIsoShort, Fragment, h, React, type ClientContext } from './runtime.ts'
 
 export interface ReviewViewProps {
@@ -35,11 +36,11 @@ function stateBadgeInfo(state: string): { readonly label: string; readonly cls: 
     case 'draft':
       return { label: '草稿', cls: 'cr-badge' }
     case 'applied':
-      return { label: '已批准并应用', cls: 'cr-badge-green' }
+      return { label: '已生效', cls: 'cr-badge-green' }
     case 'approved':
       return { label: '已批准', cls: 'cr-badge-green' }
     case 'returned':
-      return { label: '已退回修订', cls: 'cr-badge-amber' }
+      return { label: '已退回', cls: 'cr-badge-amber' }
     case 'rejected':
       return { label: '已拒绝', cls: 'cr-badge-red' }
     case 'apply_conflict':
@@ -48,6 +49,57 @@ function stateBadgeInfo(state: string): { readonly label: string; readonly cls: 
     default:
       return { label: state, cls: 'cr-badge' }
   }
+}
+
+function decisionLabel(decision: string): string {
+  switch (decision) {
+    case 'approved':
+    case 'approve':
+      return '已批准'
+    case 'returned':
+    case 'return':
+      return '已退回修订'
+    case 'rejected':
+    case 'reject':
+      return '已拒绝'
+    default:
+      return decision
+  }
+}
+
+function applyStatusLabel(status: string): string {
+  switch (status) {
+    case 'applied':
+    case 'succeeded':
+    case 'committed':
+      return '已写入磁盘'
+    case 'conflict':
+    case 'failed':
+      return '写入冲突'
+    case 'pending':
+    case 'in_progress':
+      return '写入中'
+    default:
+      return status
+  }
+}
+
+function fileOpBadgeInfo(op: string): { readonly label: string; readonly cls: string } {
+  switch (op) {
+    case 'add':
+      return { label: '新增', cls: 'cr-badge-green' }
+    case 'delete':
+      return { label: '删除', cls: 'cr-badge-red' }
+    default:
+      return { label: '修改', cls: 'cr-badge-blue' }
+  }
+}
+
+function formatHunkRange(hunk: DiffHunkDto): string {
+  const start = hunk.newCount > 0 ? hunk.newStart : hunk.oldStart
+  const count = hunk.newCount > 0 ? hunk.newCount : hunk.oldCount
+  const end = Math.max(start, start + Math.max(0, count - 1))
+  return start === end ? `第 ${start} 行` : `第 ${start}–${end} 行`
 }
 
 function collectAllHunkKeys(review: ReviewViewDto): Set<string> {
@@ -84,17 +136,19 @@ function renderReviewModeSwitch<T extends string>(
       role: 'group',
       'aria-label': label,
     },
-    options.map((option) => h(
-      'button',
-      {
-        key: option.value,
-        type: 'button',
-        className: `cr-tab${option.value === value ? ' is-active' : ''}`,
-        'aria-pressed': option.value === value,
-        onClick: () => select(option.value),
-      },
-      option.label,
-    )),
+    options.map((option) =>
+      h(
+        'button',
+        {
+          key: option.value,
+          type: 'button',
+          className: `cr-tab${option.value === value ? ' is-active' : ''}`,
+          'aria-pressed': option.value === value,
+          onClick: () => select(option.value),
+        },
+        option.label,
+      ),
+    ),
   )
 }
 
@@ -109,7 +163,6 @@ function alignSplitDiffLines(lines: readonly DiffLineDto[]): SplitDiffRow[] {
   const added: DiffLineDto[] = []
 
   const appendChanges = () => {
-    // Match changes in order within each contiguous block. Context anchors the next block.
     for (let index = 0; index < Math.max(deleted.length, added.length); index += 1) {
       rows.push({ before: deleted[index], after: added[index] })
     }
@@ -150,11 +203,30 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   const [splitDiffFiles, setSplitDiffFiles] = React.useState<Set<string>>(() => new Set())
   const [renderedMarkdownFiles, setRenderedMarkdownFiles] = React.useState<Set<string>>(() => new Set())
   const [replacement, setReplacement] = React.useState<ReviewReplacementDto | null>(null)
+  const [moreMenuOpen, setMoreMenuOpen] = React.useState(false)
+  const moreMenuRef = React.useRef<HTMLDivElement | null>(null)
   const currentReview = React.useRef<ReviewViewDto | null>(null)
   const contentRoot = React.useRef<HTMLElement | null>(null)
   const captureReplacementMotion = useReviewReplacementMotion(contentRoot, replacement)
   const requestGeneration = React.useRef(0)
   const selectedReviewDigest = React.useRef<string | undefined>(undefined)
+
+  React.useEffect(() => {
+    if (!moreMenuOpen) return
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && moreMenuRef.current?.contains(event.target)) return
+      setMoreMenuOpen(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMoreMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [moreMenuOpen])
 
   const applyReviewData = React.useCallback((response: ReviewsResponseDto) => {
     const review = response.activeReview
@@ -253,16 +325,19 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
     setData((previous) => {
       if (!previous || previous.activeReview?.proposalId !== annotation.proposalId) return previous
       const exists = previous.annotations.some((item) => item.annotationId === annotation.annotationId)
-      return { ...previous, annotations: exists
-        ? previous.annotations.map((item) => item.annotationId === annotation.annotationId ? annotation : item)
-        : [...previous.annotations, annotation] }
+      return {
+        ...previous,
+        annotations: exists
+          ? previous.annotations.map((item) => (item.annotationId === annotation.annotationId ? annotation : item))
+          : [...previous.annotations, annotation],
+      }
     })
   }, [])
   const removeAnnotation = React.useCallback((id: string) => {
     setData((previous) => previous && ({ ...previous, annotations: previous.annotations.filter((item) => item.annotationId !== id) }))
   }, [])
-  const reportAnnotationError = React.useCallback((error: unknown) => {
-    setError(error instanceof Error ? error.message : String(error))
+  const reportAnnotationError = React.useCallback((err: unknown) => {
+    setError(err instanceof Error ? err.message : String(err))
   }, [])
   const inline = useReviewAnnotations({
     review: activeReview,
@@ -298,6 +373,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   const allKeys = activeReview ? collectAllHunkKeys(activeReview) : new Set<string>()
   const selectedCount = [...selectedKeys].filter((key) => allKeys.has(key)).length
   const totalCount = allKeys.size
+  const allSelected = totalCount > 0 && selectedCount === totalCount
 
   const renderLegacyAnnotations = (filePath: string) => {
     const entries = legacyAnnotations.filter((item) => item.filePath === filePath)
@@ -310,7 +386,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
         'data-cr-annotation-id': item.annotationId,
         onClick: (event: { currentTarget: HTMLElement }) => inline.openNote(item.annotationId, event.currentTarget.getBoundingClientRect()),
       },
-      item.unmatched ? `#${item.number} · 找不到原选区` : `#${item.number} ${item.comment.slice(0, 48)}`,
+      item.unmatched ? `#${item.number} · 原选区已变化` : `#${item.number} ${item.comment.slice(0, 48)}`,
     )))
   }
 
@@ -357,56 +433,47 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
     })
   }
 
-  const handleApproveAll = async () => {
-    if (!activeReview) return
-    setBusy(true)
-    setError(null)
-    setBanner(null)
-    try {
-      const res = await postReviewAction({
-        action: 'approve_all',
-        sessionId: projectSessionId,
-        projectRoot: data?.projectRoot ?? activeProjectRoot,
-        proposalId: activeReview.proposalId,
-        revision: activeReview.revision,
-        digest: activeReview.reviewDigest,
-      })
-      setBanner(`已全部批准并应用提案 ${activeReview.proposalId}@${activeReview.revision}（写入 ${res.apply?.filesWrittenCount ?? 0} 个文件）。`)
-      await loadReviews(activeReview.proposalId)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const handleApproveSelected = async () => {
+  const handleApprovePrimary = async () => {
     if (!activeReview || selectedCount === 0) return
     setBusy(true)
     setError(null)
     setBanner(null)
     try {
-      const selectedHunks: Array<{ path: string; hunkIndex: number }> = []
-      for (const file of activeReview.files) {
-        const count = Math.max(1, file.hunks.length)
-        for (let idx = 0; idx < count; idx += 1) {
-          if (selectedKeys.has(hunkKey(file.path, idx))) {
-            selectedHunks.push({ path: file.path, hunkIndex: idx })
+      if (allSelected) {
+        const res = await postReviewAction({
+          action: 'approve_all',
+          sessionId: projectSessionId,
+          projectRoot: data?.projectRoot ?? activeProjectRoot,
+          proposalId: activeReview.proposalId,
+          revision: activeReview.revision,
+          digest: activeReview.reviewDigest,
+        })
+        setBanner(`已批准并应用全部修改（更新 ${res.apply?.filesWrittenCount ?? 0} 个文件）。`)
+      } else {
+        const selectedHunks: Array<{ path: string; hunkIndex: number }> = []
+        for (const file of activeReview.files) {
+          const count = Math.max(1, file.hunks.length)
+          for (let idx = 0; idx < count; idx += 1) {
+            if (selectedKeys.has(hunkKey(file.path, idx))) {
+              selectedHunks.push({ path: file.path, hunkIndex: idx })
+            }
           }
         }
+        const res = await postReviewAction({
+          action: 'approve_selected',
+          sessionId: projectSessionId,
+          projectRoot: data?.projectRoot ?? activeProjectRoot,
+          proposalId: activeReview.proposalId,
+          revision: activeReview.revision,
+          digest: activeReview.reviewDigest,
+          selectedHunks,
+        })
+        setBanner(
+          res.remainingHunkCount > 0
+            ? `已应用 ${res.appliedHunkCount} 处修改，其余 ${res.remainingHunkCount} 处已自动重算为下一版待审。`
+            : `已批准并应用 ${res.appliedHunkCount} 处修改。`,
+        )
       }
-      const res = await postReviewAction({
-        action: 'approve_selected',
-        sessionId: projectSessionId,
-        projectRoot: data?.projectRoot ?? activeProjectRoot,
-        proposalId: activeReview.proposalId,
-        revision: activeReview.revision,
-        digest: activeReview.reviewDigest,
-        selectedHunks,
-      })
-      setBanner(res.remainingHunkCount > 0
-            ? `已分条批准并应用 ${res.appliedHunkCount} 条修改（审计提案 ${res.appliedProposalId}）；剩余 ${res.remainingHunkCount} 条未批准改动已重算基线生成 @v${res.review?.revision ?? ''}，可继续审阅或退回 Spec。`
-            : `已全部批准并应用 ${res.appliedHunkCount} 条修改。`)
       await loadReviews(activeReview.proposalId)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -417,6 +484,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
 
   const handleReturnToSpec = async () => {
     if (!activeReview) return
+    setMoreMenuOpen(false)
     setBusy(true)
     setError(null)
     setBanner(null)
@@ -430,10 +498,10 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
         digest: activeReview.reviewDigest,
         feedbackInConversation: true,
       })
-      setBanner(`已记录退回提案 ${activeReview.proposalId}。`)
+      setBanner('已退回当前提案，等待重新修订。')
       await loadReviews(activeReview.proposalId)
-    } catch (error) {
-      reportAnnotationError(error)
+    } catch (err) {
+      reportAnnotationError(err)
     } finally {
       setBusy(false)
     }
@@ -442,7 +510,9 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   const renderDiffLineBody = (file: ReviewFileDto, line: DiffLineDto, side: 'old' | 'new', includeAlternate = false) => {
     const lineNumber = side === 'old' ? line.oldLine : line.newLine
     const alternate = includeAlternate && side === 'new' && line.oldLine !== null ? createReviewTextIndex(file, 'old') : undefined
-    return h('div', { className: 'cr-diff-line-body' },
+    return h(
+      'div',
+      { className: 'cr-diff-line-body' },
       lineNumber !== null && renderReviewSourceText(createReviewTextIndex(file, side), lineNumber, line.content, marks, alternate, line.oldLine ?? undefined),
     )
   }
@@ -498,7 +568,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
 
     return h(
       'div',
-      { className: 'cr-diff-comparison', role: 'region', tabIndex: 0, 'aria-label': `修订块 #${hunkIdx + 1} 左右对照` },
+      { className: 'cr-diff-comparison', role: 'region', tabIndex: 0, 'aria-label': `第 ${hunkIdx + 1} 处修改左右对照` },
       h(
         'table',
         { className: 'cr-diff-table cr-diff-table-split' },
@@ -518,68 +588,124 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
     )
   }
 
+  const actionsDisabled = busy || inline.processingCount > 0 || inline.dispatching
+
   return h(
     'div',
     { className: 'cr-review-shell' },
-    error && h('div', { className: 'cr-review-notice is-error', role: 'alert' },
+    error && h(
+      'div',
+      { className: 'cr-review-notice is-error', role: 'alert' },
       h('span', null, error),
-      h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setError(null) }, '关闭'),
+      h(
+        'div',
+        { style: { display: 'flex', gap: '6px' } },
+        h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void loadReviews(activeReview?.proposalId) }, '重试'),
+        h('button', { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost', onClick: () => setError(null) }, '关闭'),
+      ),
     ),
-    banner && h('div', { className: 'cr-review-notice', role: 'status' },
+    banner && h(
+      'div',
+      { className: 'cr-review-notice', role: 'status' },
       h('span', null, banner),
-      h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => setBanner(null) }, '关闭'),
+      h('button', { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost', onClick: () => setBanner(null) }, '关闭'),
     ),
     isDecidable &&
+      activeReview &&
       h(
         'div',
         { className: 'cr-review-actionbar' },
         h(
           'span',
           { className: 'cr-review-action-summary', role: 'status' },
-          `已选接受 ${selectedCount} / ${totalCount} 条修改 · 待发送 ${inline.readyCount} 条批注`,
+          h('span', null, `已选 ${selectedCount} / ${totalCount} 处修改`),
+          inline.readyCount > 0 && h('span', { className: 'cr-badge cr-badge-amber' }, `${inline.readyCount} 条待处理批注`),
         ),
         h(
           'div',
           { className: 'cr-review-action-buttons', role: 'group', 'aria-label': '提案审阅操作' },
+          (inline.readyCount > 0 || inline.processingCount > 0) &&
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'cr-btn cr-btn-xs cr-btn-amber',
+                disabled: actionsDisabled || inline.readyCount === 0,
+                onClick: () => void inline.process(),
+              },
+              inline.processingCount ? `正在处理 (${inline.processingCount})` : `发送批注 (${inline.readyCount})`,
+            ),
           h(
             'button',
             {
               type: 'button',
-              className: 'cr-btn cr-btn-xs cr-btn-green',
-              disabled: busy || inline.processingCount > 0 || inline.dispatching,
-              onClick: () => void handleApproveAll(),
+              className: `cr-btn cr-btn-xs ${allSelected ? 'cr-btn-green' : 'cr-btn-primary'}`,
+              disabled: actionsDisabled || selectedCount === 0,
+              onClick: () => void handleApprovePrimary(),
             },
-            `全部批准并应用 (${totalCount})`,
+            h(CheckIcon, { size: 12 }),
+            allSelected ? `批准并应用 (${totalCount})` : `批准已选 (${selectedCount}/${totalCount})`,
           ),
           h(
-            'button',
-            {
-              type: 'button',
-              className: 'cr-btn cr-btn-xs cr-btn-primary',
-              disabled: busy || inline.processingCount > 0 || inline.dispatching || selectedCount === 0,
-              onClick: () => void handleApproveSelected(),
-            },
-            `分条批准已选 (${selectedCount})`,
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'cr-btn cr-btn-xs cr-btn-amber',
-              disabled: busy || inline.processingCount > 0 || inline.dispatching || inline.readyCount === 0,
-              onClick: () => void inline.process(),
-            },
-            inline.processingCount ? `正在处理批注 (${inline.processingCount})` : '处理所有批注',
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'cr-btn cr-btn-xs',
-              disabled: busy || inline.processingCount > 0 || inline.dispatching,
-              onClick: () => void handleReturnToSpec(),
-            },
-            '仅记录退回',
+            'div',
+            { className: 'cr-menu-wrap', ref: moreMenuRef },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'cr-btn cr-btn-xs cr-btn-ghost',
+                'aria-expanded': moreMenuOpen,
+                'aria-haspopup': 'menu',
+                disabled: actionsDisabled,
+                onClick: () => setMoreMenuOpen((open) => !open),
+              },
+              '更多',
+              h(ChevronDownIcon, { size: 12 }),
+            ),
+            moreMenuOpen &&
+              h(
+                'div',
+                { className: 'cr-dropdown-menu', role: 'menu' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'cr-dropdown-item',
+                    disabled: allSelected,
+                    onClick: () => {
+                      setSelectedKeys(collectAllHunkKeys(activeReview))
+                      setMoreMenuOpen(false)
+                    },
+                  },
+                  '全选所有修改',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'cr-dropdown-item',
+                    disabled: selectedCount === 0,
+                    onClick: () => {
+                      setSelectedKeys(new Set())
+                      setMoreMenuOpen(false)
+                    },
+                  },
+                  '取消全选',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'cr-dropdown-item',
+                    style: { color: 'var(--cr-amber-fg)' },
+                    onClick: () => void handleReturnToSpec(),
+                  },
+                  '退回提案',
+                ),
+              ),
           ),
         ),
       ),
@@ -619,9 +745,13 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                   onClick: () => setProposalRailExpanded((expanded) => !expanded),
                 },
                 h('span', null, `提案 (${proposals.length})`),
-                h('span', { 'aria-hidden': true }, proposalRailExpanded ? '‹' : '›'),
+                h(
+                  'span',
+                  { className: `cr-chevron-rot${proposalRailExpanded ? ' is-rotated' : ''}` },
+                  h(ChevronRightIcon, { size: 13 }),
+                ),
               )
-            : h('div', { className: 'cr-proposal-rail-empty cr-muted' }, loading ? '加载提案…' : '暂无提案'),
+            : h('div', { className: 'cr-proposal-rail-empty cr-muted' }, loading ? '加载中…' : '暂无提案'),
           h(
             'div',
             { className: 'cr-proposal-rail-list' },
@@ -659,8 +789,7 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                   h(
                     'span',
                     { className: 'cr-proposal-rail-details-content' },
-                    h('span', null, `${proposal.proposalId} · #${proposal.shortCode}`),
-                    h('span', null, `${proposal.fileCount} 文件 · ${proposal.hunkCount} 修订块${annotationCount > 0 ? ` · ${annotationCount} 批注` : ''}`),
+                    h('span', null, `${proposal.fileCount} 个文件 · ${proposal.hunkCount} 处修改${annotationCount > 0 ? ` · ${annotationCount} 条批注` : ''}`),
                   ),
                 ),
               )
@@ -668,7 +797,6 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
           ),
         ),
       ),
-      // Right Word Track-Changes Detail Pane
       h(
         'div',
         {
@@ -686,12 +814,19 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
               'div',
               { className: 'cr-card cr-muted' },
               loading
-                ? '正在读取项目提案…'
-                : data?.projectRoot ? 'Spec 提交提案后将在这里显示。' : '从项目会话打开审阅，即可查看该项目的提案。',
+                ? h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                    h('div', { className: 'cr-skeleton', style: { width: '36%' } }),
+                    h('div', { className: 'cr-skeleton', style: { width: '72%' } }),
+                  )
+                : data?.projectRoot
+                  ? '暂无待审阅的规范修改。规范草案生成后会自动出现在这里。'
+                  : '在项目会话中打开审阅，即可查看该项目的规范提案。',
             )
           : h(
-              Fragment,
-              null,
+              'div',
+              { key: `${activeReview.proposalId}@${activeReview.revision}`, className: 'cr-view-enter' },
               h(
                 'div',
                 { className: 'cr-card' },
@@ -703,46 +838,29 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                     { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
                     h('span', null, activeReview.title),
                     h('span', { className: `cr-badge ${stateBadgeInfo(activeReview.state).cls}` }, stateBadgeInfo(activeReview.state).label),
-                    h('span', { className: 'cr-badge' }, `${activeReview.proposalId}@v${activeReview.revision} · #${activeReview.shortCode}`),
+                    h('span', { className: 'cr-muted', style: { fontWeight: 400 } }, `v${activeReview.revision} · ${formatIsoShort(activeReview.updatedAt)}`),
                   ),
-                  isDecidable &&
-                    h(
-                      'div',
-                      { style: { display: 'flex', gap: '6px' } },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'cr-btn cr-btn-xs',
-                          onClick: () => setSelectedKeys(collectAllHunkKeys(activeReview)),
-                        },
-                        '全选所有修改',
-                      ),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'cr-btn cr-btn-xs',
-                          onClick: () => setSelectedKeys(new Set()),
-                        },
-                        '全部暂不选',
-                      ),
-                    ),
                 ),
-                h('div', { style: { marginBottom: '6px' } }, activeReview.rationale),
-                h(
-                  'div',
-                  { className: 'cr-muted', style: { fontSize: '11px' } },
-                  `依据证据：${activeReview.evidenceVersion} · 更新时间：${formatIsoShort(activeReview.updatedAt)} · 摘要：${activeReview.reviewDigest.slice(0, 16)}…`,
-                ),
+                h('div', { style: { color: 'var(--cr-text-secondary)' } }, activeReview.rationale),
                 activeReview.decision &&
                   h(
                     'div',
-                    { style: { marginTop: '8px', padding: '8px', borderRadius: '8px', background: 'var(--dsw-alias-bg-layer2, rgba(128,128,128,0.08))', fontSize: '12px' } },
-                    h('strong', null, `决策记录：${activeReview.decision.decision} · ${formatIsoShort(activeReview.decision.decidedAt)}`),
+                    { style: { marginTop: '10px', padding: '7px 10px', borderRadius: 'var(--cr-radius-sm)', background: 'var(--cr-surface-subtle)', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                    h('strong', null, decisionLabel(activeReview.decision.decision)),
+                    h('span', { className: 'cr-muted' }, formatIsoShort(activeReview.decision.decidedAt)),
                     activeReview.applyOperation &&
-                      h('span', { className: 'cr-badge cr-badge-green', style: { marginLeft: '8px' } }, `应用状态: ${activeReview.applyOperation.status}`),
+                      h('span', { className: 'cr-badge cr-badge-green' }, applyStatusLabel(activeReview.applyOperation.status)),
                   ),
+                h(
+                  'details',
+                  { className: 'cr-tech-details' },
+                  h('summary', null, '审计详情'),
+                  h(
+                    'div',
+                    { className: 'cr-tech-details-body' },
+                    `提案：${activeReview.proposalId}@v${activeReview.revision} (#${activeReview.shortCode})\n证据版本：${activeReview.evidenceVersion}\n摘要：${activeReview.reviewDigest}`,
+                  ),
+                ),
                 renderLegacyAnnotations(''),
               ),
               activeReview.files.map((file) => {
@@ -755,16 +873,11 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                 const isMarkdown = isMarkdownReviewPath(file.path)
                 const isRendered = isMarkdown && renderedMarkdownFiles.has(file.path)
                 const diffLayout = splitDiffFiles.has(file.path) ? 'split' : 'unified'
-                const opBadge =
-                  file.op === 'add'
-                    ? 'cr-badge-green'
-                    : file.op === 'delete'
-                      ? 'cr-badge-red'
-                      : 'cr-badge-blue'
+                const opBadge = fileOpBadgeInfo(file.op)
 
                 return h(
                   'div',
-                  { key: file.path, className: 'cr-file-card' },
+                  { key: file.path, className: `cr-file-card${isCollapsed ? ' is-collapsed' : ''}` },
                   h(
                     'div',
                     { className: 'cr-file-hdr' },
@@ -774,12 +887,13 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                       isDecidable &&
                         h('input', {
                           type: 'checkbox',
+                          'aria-label': `选择文件 ${file.path} 的全部修改`,
                           checked: fileSelected === count,
                           onChange: (e: any) => toggleFileAll(file, Boolean(e.target.checked)),
                         }),
-                      h('span', { className: `cr-badge ${opBadge}` }, file.op.toUpperCase()),
+                      h('span', { className: `cr-badge ${opBadge.cls}` }, opBadge.label),
                       h('strong', { className: 'cr-review-file-path' }, file.path),
-                      h('span', { className: 'cr-muted' }, `(${fileSelected}/${count} 块已选)`),
+                      isDecidable && count > 1 && h('span', { className: 'cr-muted' }, `${fileSelected}/${count}`),
                     ),
                     h(
                       'div',
@@ -796,35 +910,44 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                         }),
                       !isCollapsed && isMarkdown &&
                         renderReviewModeSwitch(
-                          `${file.path} 的 Markdown 显示方式`, MARKDOWN_VIEW_OPTIONS, isRendered ? 'rendered' : 'source',
+                          `${file.path} 的 Markdown 显示方式`,
+                          MARKDOWN_VIEW_OPTIONS,
+                          isRendered ? 'rendered' : 'source',
                           (mode) => setMarkdownRendered(file.path, mode === 'rendered'),
                         ),
                       h(
                         'button',
                         {
                           type: 'button',
-                          className: 'cr-btn cr-btn-xs',
+                          className: 'cr-btn cr-btn-xs cr-btn-ghost',
                           'aria-expanded': !isCollapsed,
                           onClick: () => toggleCollapseFile(file.path),
                         },
-                        isCollapsed ? '展开' : '折叠',
+                        h(
+                          'span',
+                          { className: `cr-chevron-rot${isCollapsed ? '' : ' is-rotated'}` },
+                          h(ChevronDownIcon, { size: 12 }),
+                        ),
+                        isCollapsed ? '展开' : '收起',
                       ),
                     ),
                   ),
-                  !isCollapsed && isRendered && h(MarkdownRevisionPreview, { file, layout: diffLayout, marks }),
-                  !isCollapsed &&
-                    (file.hunks.length === 0
-                      ? h(
-                          'div',
-                          { className: 'cr-hunk-box' },
-                          h(
+                  h(
+                    'div',
+                    { className: `cr-collapse-body${isCollapsed ? ' is-collapsed' : ''}`, 'aria-hidden': isCollapsed, inert: isCollapsed },
+                    h(
+                      'div',
+                      { className: 'cr-collapse-inner' },
+                      isRendered && h(MarkdownRevisionPreview, { file, layout: diffLayout, marks }),
+                      file.hunks.length === 0
+                        ? h(
                             'div',
-                            { className: 'cr-hunk-bar' },
-                            h('span', null, file.op === 'add' ? '新增空文件 / 全文件新增' : '删除文件'),
-                            isDecidable &&
-                              h(
-                                'div',
-                                { style: { display: 'flex', gap: '6px' } },
+                            { className: 'cr-hunk-box' },
+                            h(
+                              'div',
+                              { className: 'cr-hunk-bar' },
+                              h('span', null, file.op === 'add' ? '新增文件' : '删除文件'),
+                              isDecidable &&
                                 h(
                                   'button',
                                   {
@@ -832,32 +955,25 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                                     className: `cr-btn cr-btn-xs${selectedKeys.has(hunkKey(file.path, 0)) ? ' cr-btn-green' : ''}`,
                                     onClick: () => toggleHunk(file.path, 0),
                                   },
-                                  selectedKeys.has(hunkKey(file.path, 0)) ? '✓ 接受此变更' : '✗ 暂不接受',
+                                  selectedKeys.has(hunkKey(file.path, 0)) ? h(CheckIcon, { size: 12 }) : h(XIcon, { size: 12 }),
+                                  selectedKeys.has(hunkKey(file.path, 0)) ? '接受' : '暂不接受',
                                 ),
-                              ),
-                          ),
-                        )
-                      : file.hunks.map((hunk, hunkIdx) => {
-                          const key = hunkKey(file.path, hunkIdx)
-                          const isSel = selectedKeys.has(key)
-                          return h(
-                            'div',
-                            {
-                              key: hunkIdx,
-                              className: `cr-hunk-box${isDecidable && !isSel ? ' is-unselected' : ''}`,
-                            },
-                            h(
+                            ),
+                          )
+                        : file.hunks.map((hunk, hunkIdx) => {
+                            const key = hunkKey(file.path, hunkIdx)
+                            const isSel = selectedKeys.has(key)
+                            return h(
                               'div',
-                              { className: 'cr-hunk-bar' },
+                              {
+                                key: hunkIdx,
+                                className: `cr-hunk-box${isDecidable && !isSel ? ' is-unselected' : ''}`,
+                              },
                               h(
-                                'span',
-                                null,
-                                `修订块 #${hunkIdx + 1} · @@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@`,
-                              ),
-                              isDecidable &&
-                                h(
-                                  'div',
-                                  { style: { display: 'flex', gap: '6px' } },
+                                'div',
+                                { className: 'cr-hunk-bar' },
+                                h('span', null, `第 ${hunkIdx + 1} 处修改 · ${formatHunkRange(hunk)}`),
+                                isDecidable &&
                                   h(
                                     'button',
                                     {
@@ -865,37 +981,41 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
                                       className: `cr-btn cr-btn-xs${isSel ? ' cr-btn-green' : ''}`,
                                       onClick: () => toggleHunk(file.path, hunkIdx),
                                     },
-                                    isSel ? '✓ 接受此条' : '✗ 暂不接受',
+                                    isSel ? h(CheckIcon, { size: 12 }) : h(XIcon, { size: 12 }),
+                                    isSel ? '接受' : '暂不接受',
                                   ),
-                                ),
-                            ),
-                            !isRendered &&
-                              (diffLayout === 'split'
-                                ? renderSplitDiffLines(file, hunk, hunkIdx)
-                                : renderUnifiedDiffLines(file, hunk)),
-                          )
-                        })),
-                  !isCollapsed && renderLegacyAnnotations(file.path),
+                              ),
+                              !isRendered &&
+                                (diffLayout === 'split'
+                                  ? renderSplitDiffLines(file, hunk, hunkIdx)
+                                  : renderUnifiedDiffLines(file, hunk)),
+                            )
+                          }),
+                      renderLegacyAnnotations(file.path),
+                    ),
+                  ),
                 )
               }),
             ),
       ),
       h(ReviewDiscussionDrawer, {
-        active: inline.question && projectSessionId ? {
-          ctx,
-          sessionId: projectSessionId,
-          projectRoot: data?.projectRoot ?? activeProjectRoot,
-          annotation: inline.question,
-          number: inline.question.number,
-          onClose: inline.closeQuestion,
-          onSaveComment: async (text: string) => {
-            if (inline.question) await inline.saveQuestion(inline.question, text)
-          },
-          onJumpToSelection: () => {
-            const id = inline.question?.annotationId
-            if (id) inline.root.current?.querySelector(`[data-cr-annotation-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-          },
-        } : null,
+        active: inline.question && projectSessionId
+          ? {
+              ctx,
+              sessionId: projectSessionId,
+              projectRoot: data?.projectRoot ?? activeProjectRoot,
+              annotation: inline.question,
+              number: inline.question.number,
+              onClose: inline.closeQuestion,
+              onSaveComment: async (text: string) => {
+                if (inline.question) await inline.saveQuestion(inline.question, text)
+              },
+              onJumpToSelection: () => {
+                const id = inline.question?.annotationId
+                if (id) inline.root.current?.querySelector(`[data-cr-annotation-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+              },
+            }
+          : null,
       }),
     ),
     inline.menu,

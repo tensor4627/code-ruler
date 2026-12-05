@@ -1,6 +1,6 @@
 # spec-dev-drift (CodeRuler)
 
-DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生前端控制中心、Word 修订式提案审阅、可溯源规范档案库与角色 Token 统计插件（`0.2.11`）。
+DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生前端控制中心、Word 修订式提案审阅、可溯源规范档案库与角色 Token 统计插件（`0.2.12`）。
 
 ## 核心能力
 
@@ -31,13 +31,13 @@ DeepSeek Harness（DSH）的 **CodeRuler · Spec / Dev / Drift** 治理、原生
 ### 1. 图形界面安装（Desktop 与 Web 通用推荐）
 
 1. 打开 DeepSeek Harness 侧边栏 **插件 → 添加插件**。
-2. 在包来源输入框填入 `<插件包绝对路径>/spec-dev-drift-0.2.11.tgz`。
+2. 在包来源输入框填入 `<插件包绝对路径>/spec-dev-drift-0.2.12.tgz`。
 3. 检查通过后完成安装，点击 **立即启用**。
 
 ### 2. Web CLI 安装
 
 ```sh
-dsh plugin --profile web add <插件包绝对路径>/spec-dev-drift-0.2.11.tgz
+dsh plugin --profile web add <插件包绝对路径>/spec-dev-drift-0.2.12.tgz
 ```
 
 ### 3. Desktop CLI 安装
@@ -45,7 +45,7 @@ dsh plugin --profile web add <插件包绝对路径>/spec-dev-drift-0.2.11.tgz
 > 注意：执行前请先启动过一次桌面端以初始化其 profile，并**完全退出**桌面端应用，再使用桌面端自带的 `dsh` 命令执行安装；完成后重新打开桌面端即可。
 
 ```sh
-dsh plugin --profile desktop add <插件包绝对路径>/spec-dev-drift-0.2.11.tgz
+dsh plugin --profile desktop add <插件包绝对路径>/spec-dev-drift-0.2.12.tgz
 ```
 
 ## 与 Codex / Gemini 订阅登录主模型联用
