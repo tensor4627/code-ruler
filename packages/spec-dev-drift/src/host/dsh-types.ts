@@ -285,6 +285,7 @@ export interface DshLlmResolvedModel {
 export interface DshLlmRuntime {
   listProviders(): ReadonlyArray<{ readonly id: string; readonly name: string }>
   listModels(provider: string): Promise<ReadonlyArray<{ readonly provider: string; readonly id: string; readonly name: string }>>
+  resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<DshLlmResolvedModel>
   resolveModel?(provider: string, model: string, signal?: AbortSignal): Promise<DshLlmResolvedModel>
   resolveCallConfig?(
     config: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },

@@ -127,15 +127,16 @@ async function loadCatalogGroups(llm: DshLlmRuntime | undefined): Promise<Catalo
     return []
   }
 
+  const resolveModelInfo = llm.resolveModelInfo ?? llm.resolveModel
   return Promise.all(
     providers.map(async (provider): Promise<CatalogProviderGroup> => {
       try {
         const rawModels = await llm.listModels(provider.id)
         const models = await Promise.all(
           rawModels.map(async (m): Promise<CatalogModelEntry> => {
-            if (typeof llm.resolveModel === 'function') {
+            if (resolveModelInfo) {
               try {
-                const resolved = await llm.resolveModel(provider.id, m.id)
+                const resolved = await resolveModelInfo.call(llm, provider.id, m.id)
                 const efforts = resolved.reasoning?.efforts?.map((e) => e.id) ?? []
                 return {
                   id: m.id,
@@ -222,7 +223,7 @@ export function registerCodeRulerHttpApi(
       const snapshot = settings.getControlPlaneSnapshot(projectRoot)
       const providers = await loadCatalogGroups(resolveHostService(ctx, 'llm'))
       return {
-        version: '0.2.1',
+        version: '0.2.2',
         preferences: snapshot.preferences,
         roles: snapshot.roles,
         catalog: { providers },

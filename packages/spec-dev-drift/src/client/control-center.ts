@@ -6,6 +6,7 @@ import {
   refreshSharedState,
   subscribeSharedState,
   type AnalyticsSummaryDto,
+  type CatalogModelDto,
   type CatalogProviderDto,
   type ControlPlaneStateDto,
   type ModelOverrideDto,
@@ -75,26 +76,18 @@ function ModelOverrideSelector(props: {
   readonly onChange: (next: ModelOverrideDto) => void
 }) {
   const { label, hint, value, providers, disabled, onChange } = props
-  const selectedProvider =
-    providers.find((p) => p.id === value.provider) ?? providers[0]
+  const selectedProvider = providers.find((p) => p.id === value.provider)
   const models = selectedProvider?.models ?? []
-  const selectedModel =
-    models.find((m) => m.id === value.model) ?? models[0]
+  const selectedModel = models.find((m) => m.id === value.model)
   const efforts = selectedModel?.efforts ?? []
 
-  const handleModeChange = (mode: 'inherit' | 'explicit') => {
-    if (mode === 'inherit') {
-      onChange({ mode: 'inherit' })
-      return
-    }
-    const p = selectedProvider
-    const m = selectedModel
-    if (!p || !m) return
+  const selectModel = (provider: CatalogProviderDto | undefined, model: CatalogModelDto | undefined) => {
+    if (!provider || !model) return
     onChange({
       mode: 'explicit',
-      provider: p.id,
-      model: m.id,
-      ...(m.defaultEffort ? { reasoningEffort: m.defaultEffort } : {}),
+      provider: provider.id,
+      model: model.id,
+      ...(model.defaultEffort ? { reasoningEffort: model.defaultEffort } : {}),
     })
   }
 
@@ -116,10 +109,21 @@ function ModelOverrideSelector(props: {
           className: 'cr-select',
           disabled: Boolean(disabled),
           value: value.mode,
-          onChange: (e: any) => handleModeChange(e.target.value === 'explicit' ? 'explicit' : 'inherit'),
+          onChange: (e: any) => {
+            if (e.target.value === 'inherit') {
+              onChange({ mode: 'inherit' })
+              return
+            }
+            const provider = selectedProvider ?? providers[0]
+            selectModel(provider, selectedModel ?? provider?.models[0])
+          },
         },
         h('option', { value: 'inherit' }, '跟随主模型继承'),
-        h('option', { value: 'explicit', disabled: providers.length === 0 }, '指定专用模型'),
+        h(
+          'option',
+          { value: 'explicit', disabled: providers.length === 0 },
+          providers.length === 0 ? '指定专用模型（暂无可用模型）' : '指定专用模型',
+        ),
       ),
     ),
     value.mode === 'explicit' &&
@@ -131,18 +135,17 @@ function ModelOverrideSelector(props: {
           {
             className: 'cr-select',
             disabled: Boolean(disabled),
-            value: value.provider ?? selectedProvider?.id ?? '',
+            value: value.provider ?? '',
             onChange: (e: any) => {
-              const p = providers.find((item) => item.id === e.target.value)
-              const firstModel = p?.models[0]
-              onChange({
-                mode: 'explicit',
-                provider: p?.id ?? e.target.value,
-                model: firstModel?.id ?? '',
-                ...(firstModel?.defaultEffort ? { reasoningEffort: firstModel.defaultEffort } : {}),
-              })
+              const provider = providers.find((item) => item.id === e.target.value)
+              selectModel(provider, provider?.models[0])
             },
           },
+          !selectedProvider && h(
+            'option',
+            { value: value.provider ?? '', disabled: true },
+            value.provider ? `${value.provider}（不可用）` : '选择提供方',
+          ),
           providers.map((p) =>
             h('option', { key: p.id, value: p.id }, `${p.name} (${p.models.length})`),
           ),
@@ -152,20 +155,15 @@ function ModelOverrideSelector(props: {
           {
             className: 'cr-select',
             disabled: Boolean(disabled) || models.length === 0,
-            value: value.model ?? selectedModel?.id ?? '',
-            onChange: (e: any) => {
-              const m = models.find((item) => item.id === e.target.value)
-              onChange({
-                mode: 'explicit',
-                provider: selectedProvider?.id ?? value.provider,
-                model: e.target.value,
-                ...(m?.defaultEffort ? { reasoningEffort: m.defaultEffort } : {}),
-              })
-            },
+            value: value.model ?? '',
+            onChange: (e: any) => selectModel(selectedProvider, models.find((item) => item.id === e.target.value)),
           },
-          models.length === 0
-            ? h('option', { value: '' }, '该 Provider 暂无可用模型')
-            : models.map((m) => h('option', { key: m.id, value: m.id }, m.name || m.id)),
+          !selectedModel && h(
+            'option',
+            { value: value.model ?? '', disabled: true },
+            value.model ? `${value.model}（不可用）` : '选择模型',
+          ),
+          models.map((m) => h('option', { key: m.id, value: m.id }, m.name || m.id)),
         ),
         efforts.length > 0 &&
           h(
@@ -198,6 +196,7 @@ function RoleConfigSection(props: {
 }) {
   const { state, saving, compact, onSave } = props
   const { preferences, roles, catalog } = state
+  const availableProviders = catalog.providers.filter((provider) => provider.models.length > 0)
 
   const toggleAudit = (trigger: string) => {
     const exists = preferences.auditOn.includes(trigger)
@@ -360,7 +359,7 @@ function RoleConfigSection(props: {
             label: '默认角色模型 (一级子代理)',
             hint: '主 Agent 委派给该角色时使用的默认模型。',
             value: cfg.primary,
-            providers: catalog.providers,
+            providers: availableProviders,
             disabled: saving,
             onChange: (next: ModelOverrideDto) =>
               void onSave({ roles: { [role.id]: { primary: next } } }),
@@ -370,7 +369,7 @@ function RoleConfigSection(props: {
                 label: '下级子代理模型 (二级 Helper)',
                 hint: '该角色再向下拆分子任务时使用（可配轻量高性价比模型）。',
                 value: cfg.subagent,
-                providers: catalog.providers,
+                providers: availableProviders,
                 disabled: saving || !preferences.allowRoleSubagents,
                 onChange: (next: ModelOverrideDto) =>
                   void onSave({ roles: { [role.id]: { subagent: next } } }),
@@ -783,7 +782,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         { className: 'cr-title-group' },
         h(CodeRulerSidebarIcon, { size: 22 }),
         h('h1', { className: 'cr-title' }, 'CodeRuler 角色协作与治理中心'),
-        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.1'}`),
+        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.2'}`),
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(

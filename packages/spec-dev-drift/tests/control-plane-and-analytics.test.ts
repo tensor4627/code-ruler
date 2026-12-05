@@ -377,9 +377,9 @@ test('HTTP API routes enforce connection.requestRejection and /sdd mode|stats|se
         requestRejection: (req) => (req.headers['x-auth'] === 'ok' ? undefined : 401),
       },
       llm: {
-        listProviders: () => [{ id: 'openai-codex', name: 'Codex' }],
-        listModels: async () => [{ provider: 'openai-codex', id: 'gpt-5', name: 'GPT-5' }],
-        resolveModel: async () => ({
+        listProviders: () => [{ id: 'empty', name: 'Unavailable' }, { id: 'openai-codex', name: 'Codex' }],
+        listModels: async (provider) => provider === 'openai-codex' ? [{ provider, id: 'gpt-5', name: 'GPT-5' }] : [],
+        resolveModelInfo: async () => ({
           provider: 'openai-codex',
           id: 'gpt-5',
           name: 'GPT-5',
@@ -402,18 +402,23 @@ test('HTTP API routes enforce connection.requestRejection and /sdd mode|stats|se
     const s0 = await invokeRoute(routes, CODE_RULER_STATE_PATH, 'GET', { headers: authHeaders })
     assert.equal(s0.status, 200)
     assert.equal(s0.json.preferences.autoDispatchEnabled, false)
-    assert.equal(s0.json.catalog.providers[0].models[0].efforts[1], 'high')
+    assert.deepEqual(s0.json.catalog.providers[0].models, [])
+    assert.deepEqual(s0.json.catalog.providers[1].models[0].efforts, ['medium', 'high'])
 
     const s1 = await invokeRoute(routes, CODE_RULER_STATE_PATH, 'POST', {
       headers: authHeaders,
       body: {
         preferences: { autoDispatchEnabled: true, maxParallelDev: 4 },
-        roles: { dev: { subagent: { mode: 'explicit', provider: 'openai-codex', model: 'gpt-5', reasoningEffort: 'medium' } } },
+        roles: { dev: {
+          primary: { mode: 'explicit', provider: 'openai-codex', model: 'gpt-5', reasoningEffort: 'high' },
+          subagent: { mode: 'explicit', provider: 'openai-codex', model: 'gpt-5', reasoningEffort: 'medium' },
+        } },
       },
     })
     assert.equal(s1.status, 200)
     assert.equal(s1.json.preferences.autoDispatchEnabled, true)
     assert.equal(s1.json.preferences.maxParallelDev, 4)
+    assert.equal(s1.json.roles.dev.primary.reasoningEffort, 'high')
     assert.equal(s1.json.roles.dev.subagent.model, 'gpt-5')
 
     // Analytics GET + POST clear
