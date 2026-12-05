@@ -22,7 +22,10 @@ import {
   SparklesIcon,
   XIcon,
 } from './icons.ts'
+import { isMarkdownReviewPath } from './markdown-revision-preview.ts'
+import { SafeMarkdownView } from './markdown-view.ts'
 import { formatIsoShort, Fragment, h, isPrimarySubmitShortcut, primaryModifierLabel, React, type ClientContext } from './runtime.ts'
+import { SegmentedControl } from './segmented-control.ts'
 
 export interface ArchivesViewProps {
   readonly ctx: ClientContext
@@ -173,9 +176,13 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const [notice, setNotice] = React.useState<{ readonly text: string; readonly fallbackPrompt?: string; readonly sent?: boolean } | null>(null)
 
   const [highlightLine, setHighlightLine] = React.useState<number | null>(null)
+  const [activeTocLine, setActiveTocLine] = React.useState<number | null>(null)
   const [tocOpen, setTocOpen] = React.useState(true)
+  const [docViewMode, setDocViewMode] = React.useState<'rendered' | 'source'>('rendered')
+  const [editSplitPreview, setEditSplitPreview] = React.useState(false)
   const [rightTab, setRightTab] = React.useState<'content' | 'edit' | 'history'>('content')
   const [editDrafts, setEditDrafts] = React.useState<Record<string, ArchiveEditFields>>({})
+  const archiveMainRef = React.useRef<HTMLDivElement | null>(null)
 
   const [promptModal, setPromptModal] = React.useState<PromptModalState | null>(null)
   const [promptText, setPromptText] = React.useState('')
@@ -281,6 +288,33 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [promptModal, newDocOpen])
+
+  React.useEffect(() => {
+    if (rightTab !== 'content' || !activeDoc || activeDoc.outline.length === 0 || typeof IntersectionObserver === 'undefined') return
+    const root = archiveMainRef.current
+    if (!root) return
+    const targets = activeDoc.outline
+      .map((item) => ({ line: item.line, el: root.querySelector<HTMLElement>(`#cr-doc-line-${item.line}`) }))
+      .filter((entry): entry is { line: number; el: HTMLElement } => Boolean(entry.el))
+    if (targets.length === 0) return
+    const visible = new Set<number>()
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const line = Number(entry.target.id.replace('cr-doc-line-', ''))
+          if (!Number.isFinite(line)) continue
+          if (entry.isIntersecting) visible.add(line)
+          else visible.delete(line)
+        }
+        if (visible.size > 0) {
+          setActiveTocLine(Math.min(...visible))
+        }
+      },
+      { root, rootMargin: '0px 0px -65% 0px', threshold: 0 },
+    )
+    for (const { el } of targets) observer.observe(el)
+    return () => observer.disconnect()
+  }, [rightTab, activeDoc, docViewMode])
 
   const updateEditFields = (patch: Partial<ArchiveEditFields>) => {
     if (!editKey || !editFields) return
@@ -650,6 +684,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               onClick: () => {
                 selectItem({ kind: 'doc', path: doc.path })
                 setHighlightLine(null)
+                setActiveTocLine(null)
                 setRightTab('content')
                 void loadArchives(doc.path)
               },
@@ -723,7 +758,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       // Right Document / Precedent / Case Inspector
       h(
         'div',
-        { className: 'cr-main-pane cr-archive-main' },
+        { className: 'cr-main-pane cr-archive-main', ref: archiveMainRef },
         loading && !activeDoc && !activePrecedent && !activeCase &&
           h(
             'div',
@@ -759,25 +794,28 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               h(
                 'div',
                 { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                h(
-                  'div',
-                  { className: 'cr-tabs', role: 'tablist', 'aria-label': '文档视图' },
-                  h(
-                    'button',
-                    { type: 'button', role: 'tab', 'aria-selected': rightTab === 'content', className: `cr-tab${rightTab === 'content' ? ' is-active' : ''}`, onClick: () => setRightTab('content') },
-                    '正文',
-                  ),
-                  h(
-                    'button',
-                    { type: 'button', role: 'tab', 'aria-selected': rightTab === 'edit', className: `cr-tab${rightTab === 'edit' ? ' is-active' : ''}`, onClick: () => setRightTab('edit') },
-                    '编辑',
-                  ),
-                  h(
-                    'button',
-                    { type: 'button', role: 'tab', 'aria-selected': rightTab === 'history', className: `cr-tab${rightTab === 'history' ? ' is-active' : ''}`, onClick: () => setRightTab('history') },
-                    `历史 (${activeDoc.history.length})`,
-                  ),
-                ),
+                h(SegmentedControl<'content' | 'edit' | 'history'>, {
+                  label: '文档视图',
+                  size: 'sm',
+                  value: rightTab,
+                  onChange: setRightTab,
+                  options: [
+                    { value: 'content', label: '正文' },
+                    { value: 'edit', label: '编辑' },
+                    { value: 'history', label: `历史 (${activeDoc.history.length})` },
+                  ],
+                }),
+                rightTab === 'content' && isMarkdownReviewPath(activeDoc.path) && activeDoc.content !== null &&
+                  h(SegmentedControl<'rendered' | 'source'>, {
+                    label: '正文显示方式',
+                    size: 'sm',
+                    value: docViewMode,
+                    onChange: setDocViewMode,
+                    options: [
+                      { value: 'rendered', label: '渲染' },
+                      { value: 'source', label: '源码' },
+                    ],
+                  }),
                 h(
                   'button',
                   {
@@ -840,7 +878,10 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                       activeDoc.outline.map((item: ArchiveOutlineDto, idx: number) =>
                         h(
                           'div',
-                          { key: `${item.line}-${idx}`, className: 'cr-outline-item' },
+                          {
+                            key: `${item.line}-${idx}`,
+                            className: `cr-outline-item${(activeTocLine ?? highlightLine) === item.line ? ' is-current' : ''}`,
+                          },
                           h(
                             'button',
                             {
@@ -921,20 +962,26 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                   ),
                 activeDoc.content === null
                   ? h('div', { className: 'cr-card cr-muted' }, '该文档尚未写入磁盘，请切换到「编辑」或先在审阅中批准提案。')
-                  : h(
-                      'div',
-                      { className: 'cr-doc-viewer' },
-                      docLines.map((lineText, idx) => {
-                        const lineNum = idx + 1
-                        const highlighted = highlightLine === lineNum
-                        return h(
-                          'div',
-                          { key: lineNum, id: `cr-doc-line-${lineNum}`, className: `cr-doc-line${highlighted ? ' is-highlight' : ''}` },
-                          h('span', { className: 'cr-diff-ln' }, String(lineNum)),
-                          h('span', { style: { paddingLeft: '10px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, lineText || ' '),
-                        )
-                      }),
-                    ),
+                  : isMarkdownReviewPath(activeDoc.path) && docViewMode === 'rendered'
+                    ? h(SafeMarkdownView, {
+                        source: activeDoc.content,
+                        anchorHeadings: true,
+                        highlightLine,
+                      })
+                    : h(
+                        'div',
+                        { className: 'cr-doc-viewer' },
+                        docLines.map((lineText, idx) => {
+                          const lineNum = idx + 1
+                          const highlighted = highlightLine === lineNum
+                          return h(
+                            'div',
+                            { key: lineNum, id: `cr-doc-line-${lineNum}`, className: `cr-doc-line${highlighted ? ' is-highlight' : ''}` },
+                            h('span', { className: 'cr-diff-ln' }, String(lineNum)),
+                            h('span', { style: { paddingLeft: '10px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, lineText || ' '),
+                          )
+                        }),
+                      ),
               ),
             rightTab === 'edit' && editFields &&
               h(
@@ -942,10 +989,11 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                 { key: 'edit', className: 'cr-card cr-view-enter' },
                 h(
                   'div',
-                  { style: { display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px', marginBottom: '10px' } },
+                  { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '10px', alignItems: 'center' } },
                   h('input', {
                     type: 'text',
                     className: 'cr-input',
+                    style: { flex: '2 1 200px' },
                     placeholder: '文档标题',
                     value: editFields.title,
                     onChange: (e: any) => updateEditFields({ title: e.target.value }),
@@ -954,6 +1002,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                     'select',
                     {
                       className: 'cr-select',
+                      style: { flex: '1 1 120px' },
                       value: editFields.category,
                       onChange: (e: any) => updateEditFields({ category: e.target.value as ArchiveCategoryDto }),
                     },
@@ -962,13 +1011,36 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                     h('option', { value: 'precedent_doc' }, '判例法文档'),
                     h('option', { value: 'governance_doc' }, '治理文档'),
                   ),
+                  isMarkdownReviewPath(activeDoc.path) &&
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: `cr-btn cr-btn-xs${editSplitPreview ? ' cr-btn-primary' : ''}`,
+                        'aria-pressed': editSplitPreview,
+                        onClick: () => setEditSplitPreview((v) => !v),
+                      },
+                      editSplitPreview ? '关闭预览' : '分屏预览',
+                    ),
                 ),
-                h('textarea', {
-                  className: 'cr-textarea',
-                  style: { minHeight: '360px', fontFamily: 'var(--cr-font-mono)', fontSize: '12px', marginBottom: '10px' },
-                  value: editFields.content,
-                  onChange: (e: any) => updateEditFields({ content: e.target.value }),
-                }),
+                isMarkdownReviewPath(activeDoc.path) && editSplitPreview
+                  ? h(
+                      'div',
+                      { className: 'cr-archive-edit-split' },
+                      h('textarea', {
+                        className: 'cr-textarea',
+                        style: { minHeight: '360px', fontFamily: 'var(--cr-font-mono)', fontSize: '12px' },
+                        value: editFields.content,
+                        onChange: (e: any) => updateEditFields({ content: e.target.value }),
+                      }),
+                      h(SafeMarkdownView, { source: editFields.content || '_空白文档_' }),
+                    )
+                  : h('textarea', {
+                      className: 'cr-textarea',
+                      style: { minHeight: '360px', fontFamily: 'var(--cr-font-mono)', fontSize: '12px', marginBottom: '10px' },
+                      value: editFields.content,
+                      onChange: (e: any) => updateEditFields({ content: e.target.value }),
+                    }),
                 h('input', {
                   type: 'text',
                   className: 'cr-input',
@@ -1178,6 +1250,17 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               ),
             ),
             h('p', { style: { margin: '0 0 8px' } }, h('strong', null, '裁决规则：'), activePrecedent.rulingText),
+            !activePrecedent.revoked && activePrecedent.maxUses > 0 &&
+              (() => {
+                const remain = Math.max(0, activePrecedent.maxUses - activePrecedent.usedCount)
+                const pct = Math.round((remain / activePrecedent.maxUses) * 100)
+                const cls = remain === 0 ? ' is-exhausted' : pct <= 35 ? ' is-warn' : ''
+                return h(
+                  'div',
+                  { className: 'cr-quota-bar', title: `剩余额度 ${remain}/${activePrecedent.maxUses}` },
+                  h('div', { className: `cr-quota-fill${cls}`, style: { width: `${pct}%` } }),
+                )
+              })(),
             h(
               'div',
               { className: 'cr-muted', style: { fontSize: '12px', marginBottom: '10px' } },

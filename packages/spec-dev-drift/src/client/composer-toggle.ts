@@ -77,6 +77,8 @@ export function CodeRulerComposerToggle({ sessionId }: { readonly sessionId?: st
     })
   }
 
+  const statusLabel = pendingCount > 0 ? `${pendingCount} 待审` : enabled ? '自动' : '手动'
+
   return h(
     'button',
     {
@@ -90,6 +92,6 @@ export function CodeRulerComposerToggle({ sessionId }: { readonly sessionId?: st
     h(ShieldIcon, { size: 14 }),
     h('span', null, 'CodeRuler'),
     h('span', { className: 'cr-dot', 'aria-hidden': 'true' }),
-    pendingCount > 0 && h('span', { className: 'cr-composer-pill-count', 'aria-live': 'polite' }, `${pendingCount} 待审`),
+    h('span', { className: pendingCount > 0 ? 'cr-composer-pill-count' : undefined, 'aria-live': 'polite' }, statusLabel),
   )
 }
