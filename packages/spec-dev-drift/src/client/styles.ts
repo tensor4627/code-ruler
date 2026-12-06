@@ -880,16 +880,19 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
   display: none;
 }
 [data-conversation-scroll]:has(> [data-slot="conversation.session"] [data-cr-session-view]) {
+  /* The review and archive panes scroll independently of the composer seat. */
+  overflow: hidden;
+
   & > [data-slot="conversation.session"] > :has(> [data-slot="conversation.view"] [data-cr-session-view]) {
     flex: 1 1 0;
     min-height: 0;
     overflow: hidden;
   }
   & > [data-composer-seat] {
-    position: relative;
-    inset: auto;
+    position: sticky;
+    inset: auto 0 0;
     flex: none;
-    margin-top: 0;
+    margin-top: auto;
     background: transparent;
 
     &:has([data-cr-composer-disclosure]) {
@@ -900,6 +903,7 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
   /* Float the native input stack; alternate composers such as approval cards stay in flow. */
   & > [data-composer-seat] :has(> [data-slot="conversation.input.dock"] [data-cr-composer-disclosure]) {
     --cr-composer-motion: 0ms;
+    --dsh-composer-text-max-height: min(336px, calc(var(--dsh-conversation-viewport-height, 100dvh) * 0.45));
     position: absolute;
     inset: auto 0 0;
     inline-size: min(100%, calc(var(--dsh-composer-card-max-width, 720px) + 2 * var(--dsh-composer-side-clearance, 16px)));
@@ -958,6 +962,11 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
     & :is([data-composer-card], [data-composer-dock], [data-queue-dock], [data-testid="todo-panel"]) {
       pointer-events: auto;
       transition: opacity var(--cr-composer-motion) var(--cr-ease), transform var(--cr-composer-motion) var(--cr-ease), visibility 0s;
+    }
+
+    & [data-composer-dock] {
+      flex-wrap: wrap;
+      row-gap: 2px;
     }
 
     &:has([data-cr-composer-disclosure="collapsed"]) :is([data-composer-card], [data-composer-dock], [data-queue-dock], [data-testid="todo-panel"]) {
@@ -1035,6 +1044,9 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 14px 18px 40px;
+}
+.cr-review-document {
+  container-type: size;
 }
 .cr-rail-item {
   width: 100%;
@@ -1480,7 +1492,8 @@ html[data-platform="darwin"] [data-sidebar-collapsed="true"] .cr-page {
 }
 .cr-markdown-preview-content {
   overflow: auto;
-  max-height: min(56vh, 420px);
+  /* Leave room for file controls and the hunk bar when the preview fills the review pane. */
+  max-block-size: max(10rem, calc(100cqb - 6rem));
   padding: 8px;
   overflow-wrap: anywhere;
   line-height: 1.6;

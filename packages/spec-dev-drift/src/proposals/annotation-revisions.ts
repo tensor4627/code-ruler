@@ -54,17 +54,19 @@ export function migrateReviewAnnotations(
      WHERE a.project_id = ? AND a.worktree_id = ? AND a.proposal_id = ?
        AND a.revision = ? AND a.status = 'open' ORDER BY a.rowid`,
   ).all(previous.projectId, previous.worktreeId, previous.proposalId, previous.revision) as unknown as StoredAnchor[]
+  const resolveAnnotation = storage.stmt(
+    "UPDATE review_annotations SET status = 'resolved', updated_at = ? WHERE annotation_id = ?",
+  )
+  const clearAnchorWork = storage.stmt(
+    'UPDATE review_inline_anchors SET unmatched = ?, phase = NULL, error = NULL WHERE annotation_id = ?',
+  )
   for (const anchor of rows) {
     if (
       edit?.annotationId === anchor.annotation_id ||
       (anchor.hunk_index !== null && approvedHunks?.get(anchor.file_path)?.has(anchor.hunk_index))
     ) {
-      storage.stmt(
-        "UPDATE review_annotations SET status = 'resolved', updated_at = ? WHERE annotation_id = ?",
-      ).run(next.updatedAt, anchor.annotation_id)
-      storage.stmt(
-        'UPDATE review_inline_anchors SET phase = NULL, error = NULL WHERE annotation_id = ?',
-      ).run(anchor.annotation_id)
+      resolveAnnotation.run(next.updatedAt, anchor.annotation_id)
+      clearAnchorWork.run(anchor.unmatched, anchor.annotation_id)
       continue
     }
 
@@ -95,12 +97,8 @@ export function migrateReviewAnnotations(
       ? nextText.slice(nextRange.startOffset, nextRange.endOffset)
       : ''
     if (!quote.trim() || !nextFile || nextText == null || !nextRange) {
-      storage.stmt(
-        'UPDATE review_annotations SET revision = ?, hunk_index = NULL, updated_at = ? WHERE annotation_id = ?',
-      ).run(next.revision, next.updatedAt, anchor.annotation_id)
-      storage.stmt(
-        'UPDATE review_inline_anchors SET unmatched = 1, phase = NULL, error = ? WHERE annotation_id = ?',
-      ).run('原标记区域已变化，请重新选择要修改的文字。', anchor.annotation_id)
+      resolveAnnotation.run(next.updatedAt, anchor.annotation_id)
+      clearAnchorWork.run(1, anchor.annotation_id)
       continue
     }
 

@@ -379,7 +379,8 @@ export function CodeRulerReviewView(props: ReviewViewProps) {
   const isDecidable = activeReview?.state === 'pending_review' || activeReview?.state === 'draft'
   const updateAnnotation = React.useCallback((annotation: ReviewAnnotationDto) => {
     setData((previous) => {
-      if (!previous || previous.activeReview?.proposalId !== annotation.proposalId) return previous
+      if (previous?.activeReview?.proposalId !== annotation.proposalId ||
+          previous.activeReview.revision !== annotation.revision) return previous
       const exists = previous.annotations.some((item) => item.annotationId === annotation.annotationId)
       return {
         ...previous,

@@ -441,6 +441,13 @@ export class StateDatabase {
       `)
       this.ensureSchema()
       this.db.exec(`${REVIEW_SESSIONS_DDL}\n${INLINE_REVIEW_DDL}`)
+      // Older builds carried unmatched anchors forward as open annotations.
+      this.stmt(
+        `UPDATE review_annotations SET status = 'resolved', updated_at = ?
+         WHERE status = 'open' AND annotation_id IN (
+           SELECT annotation_id FROM review_inline_anchors WHERE unmatched = 1
+         )`,
+      ).run(new Date().toISOString())
     } catch (err) {
       this.close()
       throw err
