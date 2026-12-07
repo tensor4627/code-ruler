@@ -177,11 +177,15 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
   const [highlightLine, setHighlightLine] = React.useState<number | null>(null)
   const [activeTocLine, setActiveTocLine] = React.useState<number | null>(null)
   const [tocOpen, setTocOpen] = React.useState(true)
+  const [railOpen, setRailOpen] = React.useState(false)
+  const [copiedFallback, setCopiedFallback] = React.useState(false)
   const [docViewMode, setDocViewMode] = React.useState<'rendered' | 'source'>('rendered')
   const [editSplitPreview, setEditSplitPreview] = React.useState(false)
   const [rightTab, setRightTab] = React.useState<'content' | 'edit' | 'history'>('content')
   const [editDrafts, setEditDrafts] = React.useState<Record<string, ArchiveEditFields>>({})
   const archiveMainRef = React.useRef<HTMLDivElement | null>(null)
+  const modalRef = React.useRef<HTMLDivElement | null>(null)
+  const modalReturnFocusRef = React.useRef<HTMLElement | null>(null)
 
   const [promptModal, setPromptModal] = React.useState<PromptModalState | null>(null)
   const [promptText, setPromptText] = React.useState('')
@@ -287,14 +291,34 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
 
   React.useEffect(() => {
     if (!promptModal && !newDocOpen) return
+    modalReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPromptModal(null)
         setNewDocOpen(false)
+        return
+      }
+      if (e.key !== 'Tab' || !modalRef.current) return
+      const focusables = Array.from(
+        modalRef.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'),
+      )
+      if (focusables.length === 0) return
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault()
+        first.focus()
       }
     }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      modalReturnFocusRef.current?.focus({ preventScroll: true })
+      modalReturnFocusRef.current = null
+    }
   }, [promptModal, newDocOpen])
 
   React.useEffect(() => {
@@ -541,31 +565,35 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       { className: 'cr-view-topbar' },
       h(
         'div',
-        { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: '1 1 auto' } },
+        { className: 'cr-row-grow' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `cr-btn cr-btn-xs cr-archive-rail-toggle${railOpen ? ' cr-btn-primary' : ''}`,
+            'aria-expanded': railOpen,
+            onClick: () => setRailOpen((open) => !open),
+          },
+          h(ListTreeIcon, { size: 13 }),
+          `列表 (${totalEntries})`,
+        ),
         h(
           'div',
-          { className: 'cr-tabs cr-tabs-scroll', role: 'tablist', 'aria-label': '档案分类筛选' },
-          ([
-            { id: 'all', label: `全部 (${totalEntries})` },
-            { id: 'software_spec', label: '软件规范' },
-            { id: 'dev_spec', label: '开发规范' },
-            { id: 'precedent_doc', label: '判例文档' },
-            { id: 'governance_doc', label: '治理' },
-            { id: 'precedents', label: `判例库 (${totalPrecedentAndCases})` },
-          ] as const).map((cat) =>
-            h(
-              'button',
-              {
-                key: cat.id,
-                type: 'button',
-                role: 'tab',
-                'aria-selected': filterCat === cat.id,
-                className: `cr-tab${filterCat === cat.id ? ' is-active' : ''}`,
-                onClick: () => setFilterCat(cat.id),
-              },
-              cat.label,
-            ),
-          ),
+          { className: 'cr-tabs-scroll' },
+          h(SegmentedControl<'all' | ArchiveCategoryDto | 'precedents'>, {
+            label: '档案分类筛选',
+            size: 'sm',
+            value: filterCat,
+            onChange: setFilterCat,
+            options: [
+              { value: 'all', label: `全部 (${totalEntries})` },
+              { value: 'software_spec', label: '软件规范' },
+              { value: 'dev_spec', label: '开发规范' },
+              { value: 'precedent_doc', label: '判例文档' },
+              { value: 'governance_doc', label: '治理' },
+              { value: 'precedents', label: `判例库 (${totalPrecedentAndCases})` },
+            ],
+          }),
         ),
         showProjectPicker &&
           data &&
@@ -590,7 +618,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
       ),
       h(
         'div',
-        { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+        { className: 'cr-row' },
         h(
           'div',
           { className: 'cr-search-box' },
@@ -652,7 +680,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         h('span', null, error),
         h(
           'div',
-          { style: { display: 'flex', gap: '6px' } },
+          { className: 'cr-row' },
           h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void loadArchives(selectedDocumentPath(archiveView.current.selection)) }, '重试'),
           h('button', { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost', onClick: () => setError(null) }, '关闭'),
         ),
@@ -660,14 +688,31 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
     notice &&
       h(
         'div',
-        { className: 'cr-review-notice', role: 'status', style: { flexDirection: 'column', alignItems: 'stretch' } },
+        { className: 'cr-review-notice cr-notice-col', role: 'status' },
         h(
           'div',
-          { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          { className: 'cr-row-between-wrap' },
           h('span', null, notice.text),
           h(
             'div',
-            { style: { display: 'flex', gap: '6px' } },
+            { className: 'cr-row' },
+            notice.fallbackPrompt &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'cr-btn cr-btn-xs',
+                  onClick: () => {
+                    if (typeof navigator !== 'undefined' && navigator.clipboard && notice.fallbackPrompt) {
+                      void navigator.clipboard.writeText(notice.fallbackPrompt).then(() => {
+                        setCopiedFallback(true)
+                        window.setTimeout(() => setCopiedFallback(false), 1800)
+                      })
+                    }
+                  },
+                },
+                copiedFallback ? '已复制' : '复制内容',
+              ),
             openView &&
               notice.sent &&
               h(
@@ -678,17 +723,13 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             h('button', { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost', onClick: () => setNotice(null) }, '关闭'),
           ),
         ),
-        notice.fallbackPrompt &&
-          h(
-            'pre',
-            { style: { margin: '6px 0 0', padding: '8px', background: 'var(--cr-surface-subtle)', borderRadius: 'var(--cr-radius-sm)', whiteSpace: 'pre-wrap', fontSize: '11px' } },
-            notice.fallbackPrompt,
-          ),
+        notice.fallbackPrompt && h('pre', { className: 'cr-copy-pre' }, notice.fallbackPrompt),
       ),
     // Split View
     h(
       'div',
-      { className: 'cr-split' },
+      { className: `cr-split cr-archive-split${railOpen ? ' is-rail-open' : ''}` },
+      h('div', { className: 'cr-archive-rail-backdrop', onClick: () => setRailOpen(false) }),
       // Left Registry Rail
       h(
         'div',
@@ -707,20 +748,21 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                 setHighlightLine(null)
                 setActiveTocLine(null)
                 setRightTab('content')
+                setRailOpen(false)
                 void loadArchives(doc.path)
               },
             },
             h(
               'div',
-              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' } },
+              { className: 'cr-row-between' },
               h('span', { className: `cr-badge ${CATEGORY_BADGE_CLS[doc.category]}` }, CATEGORY_LABELS[doc.category]),
               doc.protected && h('span', { className: 'cr-badge cr-badge-amber', title: '修改前需人工审批' }, h(LockIcon, { size: 10 }), '受保护'),
             ),
-            h('strong', { style: { fontSize: '12.5px', wordBreak: 'break-word' } }, doc.title),
-            h('div', { className: 'cr-muted', style: { fontSize: '11px', fontFamily: 'var(--cr-font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, doc.path),
+            h('strong', { className: 'cr-rail-title' }, doc.title),
+            h('div', { className: 'cr-muted cr-mono-meta cr-ellipsis' }, doc.path),
             h(
               'div',
-              { className: 'cr-muted', style: { fontSize: '11px' } },
+              { className: 'cr-muted cr-rail-sub' },
               `${doc.lineCount} 行 · ${doc.revisionCount} 次修订${doc.pendingProposalId ? ' · 有待审变更' : ''}`,
             ),
           )
@@ -734,11 +776,14 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               key: p.precedentId,
               type: 'button',
               className: `cr-rail-item${isSelected ? ' is-active' : ''}`,
-              onClick: () => selectItem({ kind: 'precedent', precedentId: p.precedentId }),
+              onClick: () => {
+                selectItem({ kind: 'precedent', precedentId: p.precedentId })
+                setRailOpen(false)
+              },
             },
             h(
               'div',
-              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' } },
+              { className: 'cr-row-between' },
               h('span', { className: 'cr-badge cr-badge-amber' }, p.precedentId),
               h(
                 'span',
@@ -746,8 +791,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
                 p.revoked ? '已撤销' : `${p.usedCount}/${p.maxUses}`,
               ),
             ),
-            h('strong', { style: { fontSize: '12px' } }, p.targetObject),
-            h('div', { className: 'cr-muted', style: { fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, p.rulingText),
+            h('strong', { className: 'cr-rail-title' }, p.targetObject),
+            h('div', { className: 'cr-muted cr-rail-sub' }, p.rulingText),
           )
         }),
         filteredCases.length > 0 && h('div', { className: 'cr-rail-section-label' }, `审计案例 (${filteredCases.length})`),
@@ -759,22 +804,25 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               key: c.caseId,
               type: 'button',
               className: `cr-rail-item${isSelected ? ' is-active' : ''}`,
-              onClick: () => selectItem({ kind: 'case', caseId: c.caseId }),
+              onClick: () => {
+                selectItem({ kind: 'case', caseId: c.caseId })
+                setRailOpen(false)
+              },
             },
             h(
               'div',
-              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' } },
+              { className: 'cr-row-between' },
               h('span', { className: 'cr-badge' }, c.caseId),
               h('span', { className: `cr-badge ${c.status === 'GRADUATED' ? 'cr-badge-green' : 'cr-badge-amber'}` }, caseStatusLabel(c.status)),
             ),
-            h('div', { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, c.intent),
+            h('div', { className: 'cr-rail-title cr-ellipsis' }, c.intent),
           )
         }),
         !loading &&
           filteredDocs.length === 0 &&
           filteredPrecedents.length === 0 &&
           filteredCases.length === 0 &&
-          h('div', { className: 'cr-muted', style: { padding: '14px 8px' } }, '暂无匹配档案，可点击右上角「新建」添加规范。'),
+          h('div', { className: 'cr-muted cr-p-empty' }, '暂无匹配档案，可点击右上角「新建」添加规范。'),
       ),
       // Right Document / Precedent / Case Inspector
       h(
@@ -798,23 +846,23 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
               { className: 'cr-archive-header' },
               h(
                 'div',
-                { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+                { className: 'cr-stack-sm' },
                 h(
                   'div',
-                  { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                  h('span', { style: { fontSize: '15px', fontWeight: 600 } }, activeDoc.title),
+                  { className: 'cr-row-wrap' },
+                  h('span', { className: 'cr-doc-title' }, activeDoc.title),
                   h('span', { className: `cr-badge ${CATEGORY_BADGE_CLS[activeDoc.category]}` }, CATEGORY_LABELS[activeDoc.category]),
                   activeDoc.protected && h('span', { className: 'cr-badge cr-badge-amber' }, h(LockIcon, { size: 10 }), '受保护'),
                 ),
                 h(
                   'div',
-                  { className: 'cr-muted', style: { fontSize: '11.5px', fontFamily: 'var(--cr-font-mono)' } },
+                  { className: 'cr-muted cr-mono-meta' },
                   `${activeDoc.path} · ${activeDoc.lineCount} 行 · 更新于 ${formatIsoShort(activeDoc.updatedAt)}`,
                 ),
               ),
               h(
                 'div',
-                { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                { className: 'cr-row-wrap' },
                 h(SegmentedControl<'content' | 'edit' | 'history'>, {
                   label: '文档视图',
                   size: 'sm',
@@ -874,8 +922,8 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             activeDoc.pendingProposalId &&
               h(
                 'div',
-                { style: { marginBottom: '10px', padding: '7px 12px', borderRadius: 'var(--cr-radius-sm)', background: 'color-mix(in srgb, var(--cr-amber) 12%, transparent)', border: '1px solid color-mix(in srgb, var(--cr-amber) 32%, transparent)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
-                h('span', { style: { fontSize: '12px', color: 'var(--cr-amber-fg)' } }, '此文档有待审阅的修改提案。'),
+                { className: 'cr-banner-amber' },
+                h('span', null, '此文档有待审阅的修改提案。'),
                 openView &&
                   h(
                     'button',
@@ -1423,7 +1471,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         },
         h(
           'div',
-          { className: 'cr-modal', role: 'dialog', 'aria-modal': 'true' },
+          { ref: modalRef, className: 'cr-modal', role: 'dialog', 'aria-modal': 'true' },
           h(
             'div',
             { className: 'cr-card-title' },
@@ -1431,8 +1479,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
             h('button', { type: 'button', className: 'cr-btn cr-btn-xs cr-btn-ghost cr-btn-icon', 'aria-label': '关闭', onClick: () => setPromptModal(null) }, h(XIcon, { size: 13 })),
           ),
           h('textarea', {
-            className: 'cr-textarea',
-            style: { minHeight: '120px', marginBottom: '12px' },
+            className: 'cr-textarea cr-prompt-area',
             placeholder: `输入内容（${primaryModifierLabel()}+Enter 发送，Esc 关闭）…`,
             value: promptText,
             autoFocus: true,
@@ -1446,7 +1493,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
           }),
           h(
             'div',
-            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            { className: 'cr-modal-actions' },
             h('button', { type: 'button', className: 'cr-btn', onClick: () => setPromptModal(null) }, '取消'),
             h(
               'button',
@@ -1473,7 +1520,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
         },
         h(
           'div',
-          { className: 'cr-modal', role: 'dialog', 'aria-modal': 'true' },
+          { ref: modalRef, className: 'cr-modal', role: 'dialog', 'aria-modal': 'true' },
           h(
             'div',
             { className: 'cr-card-title' },
@@ -1482,7 +1529,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
           ),
           h(
             'div',
-            { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' } },
+            { className: 'cr-form-grid-2' },
             h(
               'select',
               {
@@ -1512,29 +1559,26 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
           ),
           h('input', {
             type: 'text',
-            className: 'cr-input',
-            style: { width: '100%', marginBottom: '8px' },
+            className: 'cr-input cr-input-full',
             placeholder: '标题（可选，留空自动提取一级标题）',
             value: newTitle,
             onChange: (e: any) => setNewTitle(e.target.value),
           }),
           h('textarea', {
-            className: 'cr-textarea',
-            style: { minHeight: '180px', fontFamily: 'var(--cr-font-mono)', fontSize: '12px', marginBottom: '8px' },
+            className: 'cr-textarea cr-editor-area-sm',
             value: newContent,
             onChange: (e: any) => setNewContent(e.target.value),
           }),
           h('input', {
             type: 'text',
-            className: 'cr-input',
-            style: { width: '100%', marginBottom: '10px' },
+            className: 'cr-input cr-input-full-lg',
             placeholder: '创建原因（可选）…',
             value: newRationale,
             onChange: (e: any) => setNewRationale(e.target.value),
           }),
           h(
             'label',
-            { style: { display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '14px', fontSize: '12px', cursor: 'pointer' } },
+            { className: 'cr-checkbox-label cr-mb-lg' },
             h('input', {
               type: 'checkbox',
               checked: newProtect,
@@ -1544,7 +1588,7 @@ export function CodeRulerArchivesView(props: ArchivesViewProps) {
           ),
           h(
             'div',
-            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            { className: 'cr-modal-actions' },
             h(
               'button',
               {

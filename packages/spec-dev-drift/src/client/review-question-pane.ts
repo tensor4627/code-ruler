@@ -740,7 +740,7 @@ button.cr-question-reference:hover { text-decoration: underline; }
   border: 1px solid var(--cr-border-strong);
   border-radius: var(--cr-radius-sm, 6px);
   background: var(--cr-surface-elevated);
-  box-shadow: 0 5px 14px rgba(0,0,0,.16);
+  box-shadow: var(--cr-shadow-md, 0 6px 20px rgba(15, 23, 42, 0.16));
   color: inherit;
   font: inherit;
   cursor: pointer;
@@ -811,10 +811,10 @@ button.cr-question-reference:hover { text-decoration: underline; }
   border: 1px solid var(--cr-border-strong);
   border-radius: var(--cr-radius-md, 10px);
   background: var(--cr-surface-elevated);
-  box-shadow: 0 6px 20px rgba(0,0,0,.15);
+  box-shadow: var(--cr-shadow-md, 0 6px 20px rgba(15, 23, 42, 0.16));
   animation: cr-pop-in var(--cr-dur-fast, 140ms) var(--cr-ease, ease);
 }
-.cr-question-flyout label { display: grid; min-width: 0; gap: 2px; font-size: 11px; }
+.cr-question-flyout label { display: grid; min-width: 0; gap: 2px; font-size: var(--cr-fs-xs, 11px); }
 .cr-question-flyout select { inline-size: 100%; min-width: 0; }
 .cr-question-modes { inset-inline: auto 0; inline-size: 160px; }
 .cr-question-modes button {
@@ -841,7 +841,7 @@ button.cr-question-reference:hover { text-decoration: underline; }
   border: 0;
   border-radius: var(--cr-radius-pill, 999px);
   background: var(--cr-accent);
-  color: #fff;
+  color: var(--cr-primary-ink, #ffffff);
   font: inherit;
   font-size: 18px;
   line-height: 1;

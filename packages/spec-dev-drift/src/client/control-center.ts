@@ -441,10 +441,10 @@ function TokenAnalyticsSection() {
     null,
     h(
       'div',
-      { className: 'cr-card', style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '10px', padding: '10px 14px' } },
+      { className: 'cr-card cr-card-toolbar' },
       h(
         'div',
-        { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' } },
+        { className: 'cr-row-wrap' },
         h(SegmentedControl<'all' | '7d' | '24h'>, {
           label: '统计时间范围',
           value: range,
@@ -473,7 +473,7 @@ function TokenAnalyticsSection() {
       ),
       h(
         'div',
-        { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+        { className: 'cr-row' },
         h(
           'button',
           {
@@ -509,18 +509,18 @@ function TokenAnalyticsSection() {
     error &&
       h(
         'div',
-        { className: 'cr-card', role: 'alert', style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+        { className: 'cr-card cr-card-error', role: 'alert' },
         h('span', null, `加载统计失败：${error}`),
         h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void load(range, projectIdFilter) }, '重试'),
       ),
     loading && !summary && !error &&
       h(
         'div',
-        { className: 'cr-grid-4', style: { marginBottom: '12px' } },
+        { className: 'cr-grid-4 cr-mb-lg' },
         [0, 1, 2, 3].map((i) =>
           h(
             'div',
-            { key: i, className: 'cr-kpi', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            { key: i, className: 'cr-kpi cr-stack-md' },
             h('div', { className: 'cr-skeleton', style: { width: '50%', height: '11px' } }),
             h('div', { className: 'cr-skeleton', style: { width: '70%', height: '22px' } }),
           ),
@@ -599,25 +599,25 @@ function TokenAnalyticsSection() {
           ),
           h(
             'div',
-            { className: 'cr-grid-4', style: { marginBottom: '12px' } },
+            { className: 'cr-grid-4 cr-mb-lg' },
             summary.byRole.map((r) =>
               h(
                 'div',
                 { key: r.role, className: 'cr-kpi' },
                 h(
                   'div',
-                  { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' } },
+                  { className: 'cr-row-between cr-mb-sm' },
                   h(
                     'span',
-                    { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 600, fontSize: '12px' } },
-                    h('span', { style: { width: '7px', height: '7px', borderRadius: '99px', background: ROLE_COLORS[r.role].color } }),
+                    { className: 'cr-row cr-rail-title' },
+                    h('span', { className: 'cr-kpi-dot', style: { background: ROLE_COLORS[r.role].color } }),
                     ROLE_COLORS[r.role].label,
                   ),
                   h('span', { className: 'cr-badge' }, `${r.sharePct}%`),
                 ),
-                h('div', { style: { fontSize: '16px', fontWeight: 700 } }, formatTokenCount(r.totalTokens)),
-                h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, `主模型 ${formatTokenCount(r.primaryTokens)} · 子任务 ${formatTokenCount(r.helperTokens)}`),
-                h('div', { className: 'cr-muted', style: { fontSize: '11px' } }, `${r.calls} 次调用${r.topModel ? ` · ${r.topModel}` : ''}`),
+                h('div', { className: 'cr-kpi-sub-val' }, formatTokenCount(r.totalTokens)),
+                h('div', { className: 'cr-muted cr-rail-sub' }, `主模型 ${formatTokenCount(r.primaryTokens)} · 子任务 ${formatTokenCount(r.helperTokens)}`),
+                h('div', { className: 'cr-muted cr-rail-sub' }, `${r.calls} 次调用${r.topModel ? ` · ${r.topModel}` : ''}`),
               ),
             ),
           ),
@@ -775,11 +775,7 @@ function useControlPlaneState() {
 function renderConnectionError(error: string) {
   return h(
     'div',
-    {
-      className: 'cr-card',
-      role: 'alert',
-      style: { borderColor: 'var(--cr-danger-fg)', color: 'var(--cr-danger-fg)', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
-    },
+    { className: 'cr-card cr-card-error', role: 'alert' },
     h('span', null, `连接服务异常：${error}`),
     h('button', { type: 'button', className: 'cr-btn cr-btn-xs', onClick: () => void refreshSharedState() }, '重试'),
   )

@@ -12,6 +12,14 @@ export const REVIEW_ANNOTATION_CSS = `
 [data-cr-mark-color="5"] { --cr-mark-color: #87aa53; }
 [data-cr-mark-color="6"] { --cr-mark-color: #d68c56; }
 [data-cr-mark-color="7"] { --cr-mark-color: #cb77a4; }
+body[data-ds-dark-theme] [data-cr-mark-color="0"] { --cr-mark-color: #e5b94c; }
+body[data-ds-dark-theme] [data-cr-mark-color="1"] { --cr-mark-color: #58c4ba; }
+body[data-ds-dark-theme] [data-cr-mark-color="2"] { --cr-mark-color: #be95f0; }
+body[data-ds-dark-theme] [data-cr-mark-color="3"] { --cr-mark-color: #f0918c; }
+body[data-ds-dark-theme] [data-cr-mark-color="4"] { --cr-mark-color: #82b1f5; }
+body[data-ds-dark-theme] [data-cr-mark-color="5"] { --cr-mark-color: #9ec267; }
+body[data-ds-dark-theme] [data-cr-mark-color="6"] { --cr-mark-color: #e8a16b; }
+body[data-ds-dark-theme] [data-cr-mark-color="7"] { --cr-mark-color: #e08db8; }
 .cr-review-mark {
   --cr-mark-fill: 30%;
   border-radius: 3px;
@@ -64,7 +72,7 @@ export const REVIEW_ANNOTATION_CSS = `
   background: var(--cr-surface-elevated);
   border: 1px solid var(--cr-border-strong);
   border-radius: var(--cr-radius-md, 10px);
-  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.18), 0 1px 4px rgba(15, 23, 42, 0.1);
+  box-shadow: var(--cr-shadow-md, 0 6px 24px rgba(15, 23, 42, 0.18));
   animation: cr-pop-in var(--cr-dur-fast, 140ms) var(--cr-ease, ease);
 }
 .cr-review-selection-menu {
