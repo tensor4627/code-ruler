@@ -823,7 +823,7 @@ export function CodeRulerMainPage(props: { readonly ctx?: ClientContext }) {
         { className: 'cr-title-group' },
         h(CodeRulerSidebarIcon, { size: 20 }),
         h('h1', { className: 'cr-title' }, 'CodeRuler'),
-        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.2.12'}`),
+        h('span', { className: 'cr-badge' }, `v${snap.state?.version ?? '0.3.0'}`),
         saveNotice && h('span', { className: `cr-badge ${saveNotice.isError ? 'cr-badge-red' : 'cr-badge-green'}` }, saveNotice.text),
       ),
       h(
